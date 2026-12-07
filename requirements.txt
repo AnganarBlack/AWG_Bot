@@ -1,0 +1,4 @@
+pyTelegramBotAPI==4.29.1
+qrcode==8.2
+pillow==12.3.0
+paramiko==3.5.1

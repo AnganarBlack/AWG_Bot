@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Привязанная к SSH-ключу бота команда (authorized_keys: command=).
+
+Бот с основного сервера (Финляндия) управляет здесь пирами AmneziaWG. Ключ не
+даёт шелла: всё, что пришло в SSH_ORIGINAL_COMMAND, сверяется со списком ровно
+тех операций, которые делает awgctl.py, и только потом выполняется в
+контейнере amnezia-awg2. Всё прочее — отказ (rc 126) и строка в журнале.
+
+Протокол: «inspect», «exec <sh-команда>» или «revoke <ключ base64>» — бот
+убирает свой ключ, когда сервер удаляют из него (только строки с этим ключом
+и с command= этой обёртки).
+
+«uninstall-amnezia-plan» (только читает) и «uninstall-amnezia» — бот сносит с
+сервера контейнер amnezia-awg2, его образ и каталоги Amnezia, когда владелец
+удаляет сервер вместе с Amnezia. Каталоги — только настоящие пути из inspect
+контейнера и /opt/amnezia/amnezia-awg2, и только внутри /opt/amnezia.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+CONTAINER = "amnezia-awg2"
+IFACE = "awg0"
+TOOL = "awg"
+LOG = "/var/log/awgbot-remote.log"
+MAX_STDIN = 2 * 1024 * 1024
+
+AMNEZIA_ROOT = "/opt/amnezia"            # на сервере Amnezia кладёт своё только сюда
+BASE_IMAGES = ("amneziavpn/amneziawg-go",)   # базовый образ сборки контейнера
+PROTOCOL_VERSION = 2                     # что умеет эта обёртка (inspect его не отдаёт; см. «version»)
+
+D = "/opt/amnezia/awg/"
+READABLE = r"%s(?:awg0\.conf|clientsTable|wireguard_server_public_key\.key|wireguard_psk\.key)" % re.escape(D)
+WRITABLE = r"%s(?:awg0\.conf|clientsTable)" % re.escape(D)
+KEY = r"[A-Za-z0-9+/]{42,43}={0,2}"
+
+# (имя, шаблон, нужен ли stdin)
+RULES = [
+    ("read", re.compile(r"cat (%s)" % READABLE), False),
+    ("stat-mode", re.compile(r"stat -c %%a (%s)" % READABLE), False),
+    ("stat-owner", re.compile(r"stat -c %%u:%%g (%s)" % READABLE), False),
+    ("write", re.compile(r"cat > (/tmp/\.awgbot\.\d{1,16}) && chmod [0-7]{3,4} \1 && "
+                         r"chown \d{1,6}:\d{1,6} \1 && mv \1 (%s)" % WRITABLE), True),
+    ("dump", re.compile(r"%s show %s dump" % (TOOL, IFACE)), False),
+    ("show", re.compile(r"%s show %s" % (TOOL, IFACE)), False),
+    ("archive", re.compile(r"cat /tmp/\*\.tmp 2>/dev/null \|\| true"), False),
+    ("genkey", re.compile(r"%s genkey" % TOOL), False),
+    ("pubkey", re.compile(r"echo '%s' \| %s pubkey" % (KEY, TOOL)), False),
+    ("addconf", re.compile(r"cat > /tmp/\.awgbot_(add|rb) && %s addconf %s /tmp/\.awgbot_\1; "
+                           r"rm -f /tmp/\.awgbot_\1" % (TOOL, IFACE)), True),
+    ("remove", re.compile(r"%s set %s peer %s remove" % (TOOL, IFACE, KEY)), False),
+]
+
+HOOK_RE = re.compile(r"(?im)^[ \t]*(?:pre|post)(?:up|down)[ \t]*=")
+PEER_LINE_RE = re.compile(r"^\s*(?:\[Peer\]|(?:PublicKey|PresharedKey|AllowedIPs|Endpoint|"
+                          r"PersistentKeepalive)\s*=\s*[A-Za-z0-9+/=.,:\[\]\s]*|#.*|)\s*$")
+
+
+class Denied(Exception):
+    pass
+
+
+REVOKE_RE = re.compile(r"revoke (AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}={0,2})")
+SELF = "/usr/local/bin/awgbot-remote"
+
+
+def revoke(key_b64, path=None):
+    """Убрать из authorized_keys строки бота с этим ключом. Возвращает их число."""
+    path = path or os.path.expanduser("~/.ssh/authorized_keys")
+    with open(path, encoding="utf-8") as f:
+        lines = f.readlines()
+    keep = [ln for ln in lines
+            if not (key_b64 in ln.split() and ('command="%s"' % SELF) in ln)]
+    n = len(lines) - len(keep)
+    if n:
+        st = os.stat(path)
+        bak = "%s.bak-awgbot-revoke-%s" % (path, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+        with open(bak, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        os.chmod(bak, 0o600)
+        tmp = path + ".awgbot-tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(keep)
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, path)
+    return n
+
+
+# --------------------------------------------------------------------------
+# снос Amnezia с сервера
+# --------------------------------------------------------------------------
+
+def dock(args, timeout=60):
+    """docker <args> → (rc, stdout, stderr). Единственная точка вызова docker для сноса."""
+    try:
+        p = subprocess.run(["docker"] + list(args), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "", "docker %s: нет ответа за %d с" % (args[0], timeout)
+    except OSError as e:
+        return 127, "", "docker не запускается: %s" % e
+    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+def one_line(text, n=160):
+    return re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e\u0400-\u04ff]", " ", text or "")).strip()[:n]
+
+
+def safe_amnezia_dir(path):
+    """Можно ли сносить каталог целиком. → (True, "") или (False, причина).
+
+    Только /opt/amnezia/<имя> или /opt/amnezia/<имя>/<имя>: не сам /opt/amnezia,
+    не пустая строка, не «/», без «..» и без симлинков (путь равен своему realpath)."""
+    if not path or not isinstance(path, str):
+        return False, "пустой путь"
+    if path == "/" or not os.path.isabs(path) or path != os.path.normpath(path):
+        return False, "путь не нормализован"
+    root = AMNEZIA_ROOT.rstrip("/")
+    if not path.startswith(root + "/"):
+        return False, "вне %s" % root
+    rel = path[len(root) + 1:]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", rel) or any(x in (".", "..") for x in rel.split("/")):
+        return False, "неожиданное имя каталога"
+    if os.path.realpath(path) != path:
+        return False, "симлинк"
+    if not os.path.isdir(path):
+        return False, "нет такого каталога"
+    return True, ""
+
+
+def extra_images(ref, image_id):
+    """Остальные теги образов этого контейнера и базового образа Amnezia: репозиторий
+    должен совпасть ровно (amnezia-awg2, amneziavpn/amneziawg-go), не маска."""
+    rc, out, _ = dock(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
+    found = []
+    if rc != 0:
+        return found
+    for ln in out.splitlines():
+        ln = ln.strip()
+        repo, _, tag = ln.rpartition(":")
+        if repo in (CONTAINER,) + BASE_IMAGES and tag and tag != "<none>" and ln != ref and ln not in found:
+            found.append(ln)
+    return found
+
+
+def gather():
+    """Прочитать с сервера всё, что относится к контейнеру. Ничего не меняет."""
+    info = {"exists": False, "running": False, "id": "", "image_ref": CONTAINER, "image_id": "",
+            "ports": [], "networks": [], "mounts": [], "volumes": [], "error": "", "extra_images": []}
+    rc, out, err = dock(["container", "inspect", CONTAINER])
+    if rc != 0:
+        info["extra_images"] = extra_images(CONTAINER, "")
+        if not re.search(r"[Nn]o such (?:container|object)", err):
+            info["error"] = one_line(err) or "docker inspect rc=%d" % rc
+        return info
+    try:
+        d = json.loads(out)[0]
+    except (ValueError, IndexError, TypeError):
+        info["error"] = "docker inspect: непонятный ответ"
+        return info
+    info["exists"] = True
+    info["running"] = bool((d.get("State") or {}).get("Running"))
+    info["id"] = d.get("Id") or ""
+    info["image_ref"] = (d.get("Config") or {}).get("Image") or CONTAINER
+    info["image_id"] = d.get("Image") or ""
+    info["ports"] = sorted({k.split("/")[0] for k in ((d.get("HostConfig") or {}).get("PortBindings") or {})
+                            if k.split("/")[0].isdigit()})
+    info["networks"] = sorted(((d.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+    info["extra_images"] = extra_images(info["image_ref"], info["image_id"])
+    for m in d.get("Mounts") or []:
+        if m.get("Type") == "bind":
+            info["mounts"].append(m.get("Source") or "")
+        elif m.get("Type") == "volume":
+            info["volumes"].append(m.get("Name") or "")
+    return info
+
+
+def shared_sources(own_id):
+    """Источники bind-монтирований ДРУГИХ контейнеров: их каталоги не трогаем.
+    Одноразовый помощник бота (AWGBOT_IGNORE_CONTAINERS) не в счёт — он сам
+    монтирует /opt/amnezia, чтобы дотянуться до хоста."""
+    ignore = set(x for x in os.environ.get("AWGBOT_IGNORE_CONTAINERS", "").split(",") if x)
+    rc, out, _ = dock(["ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.Names}}"])
+    ids = []
+    if rc == 0:
+        for ln in out.splitlines():
+            parts = ln.split()
+            if parts and parts[0] != own_id and not (set(parts[1:]) & ignore):
+                ids.append(parts[0])
+    if not ids:
+        return set()
+    rc, out, _ = dock(["container", "inspect", "-f", "{{range .Mounts}}{{.Source}}\n{{end}}"] + ids)
+    return set(x for x in out.splitlines() if x)
+
+
+def candidate_dirs(info):
+    """[(путь, откуда)] — каталоги, которые принадлежат контейнеру."""
+    cands, seen = [], set()
+    for src in info["mounts"] + [os.path.join(AMNEZIA_ROOT, CONTAINER)]:
+        if src not in seen:
+            seen.add(src)
+            cands.append(src)
+    return cands
+
+
+def classify_dirs(info):
+    """→ (удалить [путь], оставить [(путь, причина)], чужое/системное [путь])."""
+    shared = shared_sources(info["id"]) if info["exists"] else set()
+    root = AMNEZIA_ROOT.rstrip("/") + "/"
+    dels, keeps, system = [], [], []
+    for path in candidate_dirs(info):
+        conventional = path == os.path.join(AMNEZIA_ROOT, CONTAINER)
+        if not path.startswith(root):
+            if path in info["mounts"]:
+                system.append(path)               # /lib/modules и т. п. — не Amnezia
+            continue
+        ok, why = safe_amnezia_dir(path)
+        if not ok:
+            if why == "нет такого каталога" and conventional:
+                continue                          # стандартного каталога просто нет
+            keeps.append((path, why))
+        elif path in shared or any(s == path or s.startswith(path + "/") for s in shared):
+            keeps.append((path, "им пользуется другой контейнер"))
+        else:
+            dels.append(path)
+    return dels, keeps, system
+
+
+def uninstall_plan():
+    """Строки «PLAN …»: что снесёт uninstall-amnezia. Только чтение."""
+    info = gather()
+    lines = []
+    if info["error"]:
+        lines.append("PLAN error %s" % info["error"])
+    lines.append("PLAN container %s" % ("running" if info["running"] else "stopped" if info["exists"] else "absent"))
+    lines.append("PLAN image %s" % one_line(info["image_ref"]))
+    for ref in info["extra_images"]:
+        lines.append("PLAN image-extra %s" % one_line(ref).replace(" ", "_"))
+    for port in info["ports"]:
+        lines.append("PLAN port %s" % port)
+    dels, keeps, system = classify_dirs(info)
+    for path in dels:
+        lines.append("PLAN dir %s" % path.replace(" ", "_"))
+    for path, why in keeps:
+        lines.append("PLAN keep %s %s" % (one_line(path).replace(" ", "_"), why))
+    for name in info["networks"]:
+        if name.startswith("amnezia"):
+            lines.append("PLAN network %s" % one_line(name).replace(" ", "_"))
+    for name in info["volumes"]:
+        lines.append("PLAN keep volume:%s именованный том, не трогаю" % one_line(name).replace(" ", "_"))
+    return lines
+
+
+def iptables_lines(port):
+    """Правила iptables (filter и nat) с этим портом. None — iptables нет."""
+    found, have = [], False
+    for tbl in ([], ["-t", "nat"]):
+        try:
+            p = subprocess.run(["iptables"] + tbl + ["-S"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if p.returncode != 0:
+            continue
+        have = True
+        found += [ln for ln in p.stdout.decode("utf-8", "replace").splitlines()
+                  if re.search(r"--dport %s\b" % re.escape(port), ln)]
+    return found if have else None
+
+
+def uninstall_amnezia():
+    """Снести контейнер, образ, каталоги Amnezia. → [(шаг, статус, подробности)].
+
+    Статусы: OK — сделано, SKIP — делать нечего, KEEP — оставлено намеренно,
+    FAIL — не удалось. Критичный шаг — «container»: пока он FAIL, бот сервер не отпускает."""
+    steps = []
+
+    def add(name, status, detail=""):
+        steps.append((name, status, one_line(detail)))
+
+    info = gather()
+    if info["error"]:
+        add("container", "FAIL", info["error"])
+        return steps
+    # что сносить — решаем ДО удаления контейнера: потом inspect уже нечего читать
+    dels, keeps, system = classify_dirs(info)
+    port = info["ports"][0] if info["ports"] else ""
+    nets = [n for n in info["networks"] if n.startswith("amnezia")]
+
+    if info["exists"]:
+        stop_err = ""
+        if info["running"]:
+            rc, _, stop_err = dock(["stop", "-t", "10", CONTAINER], timeout=90)
+            stop_err = stop_err if rc != 0 else ""
+        rc, _, err = dock(["rm", "-v", CONTAINER], timeout=60)
+        if rc == 0:
+            add("container", "OK", "%s остановлен и удалён" % CONTAINER)
+        else:
+            add("container", "FAIL", (err or "docker rm rc=%d" % rc) + (" / stop: " + stop_err if stop_err else ""))
+            return steps                          # контейнер на месте — дальше не идём
+    else:
+        add("container", "SKIP", "контейнера %s уже нет" % CONTAINER)
+
+    ref = info["image_ref"]
+    rc, _, err = dock(["rmi", ref])
+    retry = rc != 0 and re.search(r"multiple repositories|must be forced", err)
+    if rc == 0:
+        add("image", "OK", "образ %s удалён" % ref)
+    elif retry:
+        pass                                       # у образа ещё есть теги — повторим после их снятия
+    elif re.search(r"[Nn]o such image", err):
+        add("image", "SKIP", "образа %s нет" % ref)
+    else:
+        add("image", "FAIL", err or "docker rmi rc=%d" % rc)
+    for ref2 in info["extra_images"]:
+        rc, _, err = dock(["rmi", ref2])
+        if rc == 0:
+            add("image:" + ref2, "OK", "образ %s удалён" % ref2)
+        elif re.search(r"[Nn]o such image", err):
+            add("image:" + ref2, "SKIP", "образа %s уже нет" % ref2)
+        else:
+            add("image:" + ref2, "KEEP", "образ %s оставлен: %s" % (ref2, err or "rc=%d" % rc))
+    if retry:
+        rc, _, err = dock(["rmi", ref])
+        if rc == 0:
+            add("image", "OK", "образ %s удалён" % ref)
+        elif re.search(r"[Nn]o such image", err):
+            add("image", "SKIP", "образа %s уже нет" % ref)
+        else:
+            add("image", "FAIL", err or "docker rmi rc=%d" % rc)
+
+    for path in dels:
+        ok, why = safe_amnezia_dir(path)            # ещё раз, прямо перед удалением
+        if not ok:
+            add("dir:" + path.replace(" ", "_"), "KEEP", why)
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError as e:
+            add("dir:" + path, "FAIL", "не удалился: %s" % e)
+            continue
+        add("dir:" + path, "FAIL" if os.path.exists(path) else "OK",
+            "осталось" if os.path.exists(path) else "каталог удалён")
+    for path, why in keeps:
+        add("dir:" + one_line(path).replace(" ", "_"), "KEEP", why)
+    root = AMNEZIA_ROOT.rstrip("/")
+    if os.path.isdir(root) and not os.path.islink(root):
+        try:
+            os.rmdir(root)                          # только если пуст
+            add("dir:" + root, "OK", "пустой каталог удалён")
+        except OSError:
+            pass
+    for name in nets:
+        rc, _, err = dock(["network", "rm", name])
+        if rc == 0:
+            add("network", "OK", "сеть %s удалена" % name)
+        elif re.search(r"[Nn]o such network", err):
+            add("network", "SKIP", "сети %s нет" % name)
+        else:
+            add("network", "KEEP", "сеть %s оставлена: %s" % (name, err or "rc=%d" % rc))
+    if port:
+        left = iptables_lines(port)
+        if left is None:
+            add("firewall", "SKIP", "iptables недоступен, правила не проверялись")
+        elif left:
+            add("firewall", "KEEP", "правил iptables с портом %s осталось %d; не трогаю — "
+                "не видно, что они созданы под этот контейнер" % (port, len(left)))
+        else:
+            add("firewall", "OK", "правил с портом %s не осталось" % port)
+    else:
+        add("firewall", "SKIP", "порт неизвестен")
+    return steps
+
+
+def classify(op):
+    """op → (имя правила, sh-команда | None, нужен ли stdin, match). Иначе Denied."""
+    if op == "inspect":
+        return "inspect", None, False, None
+    if op in ("uninstall-amnezia", "uninstall-amnezia-plan"):
+        return op, None, False, None
+    if op == "version":
+        return "version", None, False, None
+    m = REVOKE_RE.fullmatch(op)
+    if m:
+        return "revoke", None, False, m
+    if not op.startswith("exec "):
+        raise Denied("unknown op")
+    cmd = op[5:]
+    for name, rx, needs_stdin in RULES:
+        m = rx.fullmatch(cmd)
+        if m:
+            return name, cmd, needs_stdin, m
+    raise Denied("command not allowed")
+
+
+def check_payload(name, m, data):
+    """Содержимое, которое пишется в файлы туннеля или уходит в addconf."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Denied("payload not utf-8")
+    if name == "write":
+        dst = m.group(2)
+        if dst.endswith("awg0.conf"):
+            if "[Interface]" not in text:
+                raise Denied("conf without [Interface]")
+            # PostUp/PreUp & co выполняются при старте контейнера — их бот не пишет никогда
+            if HOOK_RE.search(text):
+                raise Denied("hook lines in conf")
+        else:
+            try:
+                table = json.loads(text)
+            except ValueError:
+                raise Denied("clientsTable is not JSON")
+            if not isinstance(table, list):
+                raise Denied("clientsTable is not a list")
+    elif name == "addconf":
+        for ln in text.splitlines():
+            if not PEER_LINE_RE.match(ln):
+                raise Denied("unexpected line in addconf")
+
+
+def log(msg):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write("%s %s %s\n" % (datetime.datetime.now().isoformat(timespec="seconds"),
+                                    os.environ.get("SSH_CLIENT", "-").split(" ")[0], msg))
+    except OSError:
+        pass
+
+
+def main():
+    op = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    try:
+        name, cmd, needs_stdin, m = classify(op)
+        data = None
+        if needs_stdin:
+            data = sys.stdin.buffer.read(MAX_STDIN + 1)
+            if len(data) > MAX_STDIN:
+                raise Denied("payload too large")
+            check_payload(name, m, data)
+    except Denied as e:
+        log("DENY %s (%s)" % (e, op.split(" ")[1] if " " in op else op[:20]))
+        sys.stderr.write("awgbot-remote: denied: %s\n" % e)
+        return 126
+    if name == "revoke":
+        try:
+            n = revoke(m.group(1))
+        except OSError as e:
+            sys.stderr.write("awgbot-remote: revoke failed: %s\n" % e)
+            return 1
+        log("REVOKE %d line(s)" % n)
+        sys.stdout.write("revoked %d\n" % n if n else "not found\n")
+        return 0
+    if name == "version":
+        sys.stdout.write("awgbot-remote %d\n" % PROTOCOL_VERSION)
+        return 0
+    if name == "uninstall-amnezia-plan":
+        for ln in uninstall_plan():
+            sys.stdout.write(ln + "\n")
+        return 0
+    if name == "uninstall-amnezia":
+        log("UNINSTALL start")
+        steps = uninstall_amnezia()
+        failed = [n for n, st, _ in steps if st == "FAIL"]
+        for n, st, detail in steps:
+            log("UNINSTALL %s %s %s" % (n, st, detail))
+            sys.stdout.write("STEP %s %s %s\n" % (n, st, detail))
+        sys.stdout.write("RESULT %s\n" % ("partial" if failed else "ok"))
+        log("UNINSTALL done %s" % ("partial" if failed else "ok"))
+        return 3 if failed else 0
+    if name == "inspect":
+        argv = ["docker", "inspect", CONTAINER]
+    else:
+        argv = ["docker", "exec"] + (["-i"] if needs_stdin else []) + [CONTAINER, "sh", "-c", cmd]
+    p = subprocess.run(argv, input=data, stdin=(None if needs_stdin else subprocess.DEVNULL),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    out = p.stdout
+    if name == "archive":
+        # из архива конфигов боту нужны только занятые адреса — ключи не отдаём
+        out = b"".join(ln + b"\n" for ln in out.splitlines()
+                       if re.match(rb"^\s*AllowedIPs\s*=\s*[0-9./, ]+\s*$", ln))
+    if name not in ("read", "dump", "show", "inspect", "stat-mode", "stat-owner", "archive"):
+        log("OK %s rc=%d" % (name, p.returncode))
+    sys.stdout.buffer.write(out)
+    sys.stderr.buffer.write(p.stderr)
+    return p.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

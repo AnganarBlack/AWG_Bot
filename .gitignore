@@ -1,0 +1,39 @@
+# локальное окружение и кэши
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.idea/
+.vscode/
+
+# секреты и живое состояние бота — никогда не коммитить
+.env
+.env.*
+!.env.example
+bot.conf.json
+data/
+backups/
+*.tar
+*.tar.gz
+*.tar.bz2
+*.tgz
+
+# ключи, конфиги клиентов, хостовые файлы
+id_ed25519
+id_ed25519.pub
+id_rsa
+id_rsa.pub
+*.pem
+*.key
+known_hosts
+known_hosts.*
+*.conf
+!remote/awgbot-remote
+
+# локальные заметки и каталоги, которых не должно быть в репозитории
+Anganar/
+update.md

@@ -1,0 +1,16 @@
+# В образ уезжает только app/ и remote/. Состояние и выданные конфиги с
+# приватными ключами не должны попадать в контекст сборки.
+data/
+Anganar/
+update.md
+.git
+.venv
+venv
+__pycache__
+.pytest_cache
+*.tar
+*.tar.gz
+.env
+.env.*
+bot.conf.json
+README.md
