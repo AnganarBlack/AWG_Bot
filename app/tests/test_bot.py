@@ -549,22 +549,21 @@ class TestTunnelSwitchButtons(unittest.TestCase):
     def switches(self):
         return [cb for t, cb in self.buttons if t.startswith("🔀")]
 
-    def test_list_screen_offers_both_other_tunnels(self):
+    def test_list_screen_has_no_server_switch_and_goes_back_to_server(self):
+        """Серверы выбираются один раз, в «Все конфиги»; внутри списка переключателей нет."""
         botmod.render_list(42, 7, "all", "awg2", 0)
-        self.assertEqual(self.switches(), ["list:all:awg3:0"])
-
-    def test_list_screen_from_third_tunnel(self):
-        botmod.render_list(42, 7, "all", "awg3", 0)
-        self.assertEqual(self.switches(), ["list:all:awg2:0"])
+        self.assertEqual(self.switches(), [])
+        self.assertIn("cs:awg2", [cb for _, cb in self.buttons])
 
     def test_list_screen_keeps_mode(self):
-        """Переключение туннеля не должно ронять режим «только активные»."""
-        botmod.render_list(42, 7, "live", "awg2", 0)
-        self.assertEqual(self.switches(), ["list:live:awg3:0"])
+        botmod.render_list(42, 7, "live", "awg3", 0)
+        self.assertEqual(self.switches(), [])
+        self.assertIn(("📋 Все", "list:all:awg3:0"), self.buttons)
 
-    def test_stale_screen_offers_both_other_tunnels(self):
+    def test_stale_screen_has_no_server_switch(self):
         botmod.render_stale(42, 7, 111, "awg2", 0, cands=[])
-        self.assertEqual(self.switches(), ["stale:awg3:0"])
+        self.assertEqual(self.switches(), [])
+        self.assertIn("cs:awg2", [cb for _, cb in self.buttons])
 
 
 class TestLiveList(unittest.TestCase):
@@ -612,17 +611,15 @@ class TestLiveList(unittest.TestCase):
         self.assertIn("2</b> из 5", self.text)
         self.assertIn("10 минут", self.text)
 
-    def test_new_ip_filter_splits_by_move(self):
-        """«3.1 NewIP» — кто выходил на связь после переезда сервера, «Не перешли» — остальные."""
-        since = int(time.time() - awgctl.HOST_MOVED_AT)
-        self.feed([self.peer("После", 60), self.peer("Впритык", since - 5),
-                   self.peer("До", since + 3600), self.peer("Никогда", None)])
-        botmod.render_list(42, 7, "new", "awg3", 0)
-        self.assertEqual(sorted(self.names()), ["Впритык", "После"])
-        self.assertIn("3.1 NewIP", self.text)
-        botmod.render_list(42, 7, "old", "awg3", 0)
-        self.assertEqual(sorted(self.names()), ["До", "Никогда"])
-        self.assertIn(awgctl.HOST_NAME, self.text)
+    def test_migration_filters_are_gone(self):
+        """Фильтров «NewIP / не перешли» нет; старые кнопки показывают просто все конфиги."""
+        self.feed([self.peer("После", 60), self.peer("До", 99999999)])
+        for old in ("new", "old"):
+            botmod.render_list(42, 7, old, "awg3", 0)
+            self.assertEqual(sorted(self.names()), ["До", "После"])
+            labels = " ".join(t for t, _ in self.buttons)
+            self.assertNotIn("NewIP", labels)
+            self.assertNotIn("Не перешли", labels)
 
     def test_all_mode_keeps_everyone(self):
         self.feed([self.peer("Онлайн", 60), self.peer("Утром", 6 * 3600)])
@@ -670,9 +667,18 @@ class TestStaleChecks(unittest.TestCase):
         self.assertEqual([c["pub"] for c in botmod.stale_pick(222, "awg2", self.cands)],
                          ["A=", "B=", "C="])
 
-    def test_menu_has_cleanup_button(self):
+    def test_cleanup_button_is_per_server_not_in_main_menu(self):
         labels = [b.text for row in botmod.main_menu(111).keyboard for b in row]
-        self.assertTrue(any("2 недели" in t for t in labels))
+        self.assertFalse(any("2 недели" in t for t in labels))
+        seen = []
+        orig = botmod.safe_edit
+        botmod.safe_edit = lambda chat, mid, text, kb: seen.extend(
+            (b.text, b.callback_data) for row in kb.keyboard for b in row)
+        try:
+            botmod.render_server_hub(1, 2, "awg2")
+        finally:
+            botmod.safe_edit = orig
+        self.assertIn(("🧹 Не подключались 2 недели", "stale:awg2:0"), seen)
 
 
 class TestStaleNote(unittest.TestCase):
@@ -892,8 +898,16 @@ class TestAccessRules(unittest.TestCase):
 
     def test_menu_hides_access_from_plain_admin(self):
         def texts(uid):
-            kb = botmod.main_menu(uid)
-            return [b.text for row in kb.keyboard for b in row]
+            seen = []
+            def grab(chat, mid, text, kb):
+                seen.extend(b.text for row in kb.keyboard for b in row)
+            orig = botmod.safe_edit
+            botmod.safe_edit = grab
+            try:
+                botmod.render_settings(1, 2, uid)
+            finally:
+                botmod.safe_edit = orig
+            return seen
         self.assertTrue(any("Доступ" in t for t in texts(111)))
         self.assertFalse(any("Доступ" in t for t in texts(222)))
 
@@ -1016,11 +1030,11 @@ class TestClosedTunnel(unittest.TestCase):
         cbs = [cb for _, cb in self.shot["btns"] if cb.startswith("new_t:")]
         self.assertEqual(cbs, ["new_t:awg3"])
 
-    def test_closed_tunnel_is_explained_not_hidden(self):
-        """Молча пропасть нельзя: владелец должен понимать, почему порта нет."""
+    def test_new_screen_has_no_extra_text(self):
+        """Экран выбора — только заголовок; имя/порт/особенность лежат в кнопках."""
         self.route("new")
-        self.assertIn("49778", self.shot["text"])
-        self.assertIn("Закрыты для новых", self.shot["text"])
+        self.assertEqual(self.shot["text"], "➕ <b>Новый конфиг</b>")
+        self.assertNotIn("49778", " ".join(t for t, _ in self.shot["btns"]))
 
     def test_direct_press_on_closed_is_refused(self):
         """Кнопка из вчерашнего сообщения не должна заводить нового клиента."""

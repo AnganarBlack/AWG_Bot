@@ -192,6 +192,9 @@ class TestLocalUI(LocalBase):
         self.assertIn("PUBR", b.STATE["clients"])
         kb = b.main_menu(7)
         datas = [c for _, c in self.buttons(kb)]
+        self.assertFalse([d for d in datas if "awg2" in d])
+        b.route(self.cb, 7, 100, "cfg")                 # один сервер — сразу его экран
+        datas = [c for _, c in self.buttons(self.edits[-1][1])]
         self.assertIn("list:all:riga:0", datas)
         self.assertIn("stale:riga:0", datas)
         self.assertFalse([d for d in datas if "awg2" in d])

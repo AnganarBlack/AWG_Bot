@@ -112,6 +112,102 @@ def load_default() -> str:
         return ""
 
 
+# --------------------------------------------------------------------------
+# собственный адрес бота
+# --------------------------------------------------------------------------
+
+SELF_IP = ""            # публичный IP сервера, на котором работает бот (кэш процесса)
+_IPV4 = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+DETECT_URLS = ("https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com")
+
+
+def _valid_ip(s: str) -> bool:
+    return bool(s) and bool(_IPV4.match(s)) and all(int(x) <= 255 for x in s.split("."))
+
+
+def load_self_ip() -> str:
+    """Запомненный адрес из servers.json ("" — не записан)."""
+    try:
+        with open(servers_path(), encoding="utf-8") as f:
+            ip = str(json.load(f).get("self_ip") or "").strip()
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""
+    return ip if _valid_ip(ip) else ""
+
+
+def detect_public_ip() -> str:
+    """Один раз спросить у внешнего сервиса, какой у нас публичный адрес."""
+    import urllib.request
+    for url in DETECT_URLS:
+        try:
+            with urllib.request.urlopen(url, timeout=4) as r:
+                ip = r.read(64).decode("ascii", "replace").strip()
+            if _valid_ip(ip):
+                return ip
+        except Exception:
+            continue
+    return ""
+
+
+def ensure_self_ip(detect=None) -> str:
+    """Свой публичный адрес бота: AWGBOT_MAIN_IP (главнее всего) → записанный в
+    servers.json → встроенный → определить через сеть. Найденное запоминается в
+    servers.json ("self_ip"), так что сеть нужна один раз. Он же — from= в
+    authorized_keys удалённых серверов."""
+    global SELF_IP, MAIN_IP
+    ip = (os.environ.get("AWGBOT_MAIN_IP") or "").strip()
+    if not _valid_ip(ip):
+        ip = load_self_ip()
+    if not _valid_ip(ip) and _valid_ip(MAIN_IP or ""):
+        ip = MAIN_IP
+    if not _valid_ip(ip):
+        try:
+            ip = (detect or detect_public_ip)() or ""
+        except Exception:
+            ip = ""
+    if not _valid_ip(ip):
+        return ""
+    SELF_IP = ip
+    MAIN_IP = ip
+    if os.path.exists(servers_path()) and load_self_ip() != ip:
+        save_servers(load_servers() or list(TUNNELS.values()))
+        awgctl.audit("SELF_IP saved")
+    return ip
+
+
+def docker_gateway() -> str:
+    """Адрес шлюза docker-сети бота (хост с точки зрения контейнера), из /proc/net/route."""
+    try:
+        with open("/proc/net/route", encoding="ascii") as f:
+            next(f)
+            for ln in f:
+                c = ln.split()
+                if len(c) > 2 and c[1] == "00000000":
+                    b = bytes.fromhex(c[2])[::-1]
+                    return ".".join(str(x) for x in b)
+    except (OSError, ValueError, StopIteration):
+        pass
+    return ""
+
+
+def is_self(host: str) -> bool:
+    """Адрес — это сам сервер бота: его публичный IP, loopback или шлюз docker."""
+    if not host:
+        return False
+    if host in (MAIN_IP, SELF_IP) or host.startswith("127.") or host in ("0.0.0.0", "172.17.0.1"):
+        return True
+    if host == docker_gateway():
+        return True
+    return any(host == awgctl.host_of(t) for t in TUNNELS.values() if not awgctl.is_remote(t) and awgctl.host_of(t))
+
+
+def local_server() -> Tunnel | None:
+    for t in TUNNELS.values():
+        if not awgctl.is_remote(t):
+            return t
+    return None
+
+
 def pick_default(items: list[Tunnel], wanted: str = "") -> str:
     """Сервер по умолчанию: записанный, если он ещё в списке, иначе первый из списка."""
     keys = [t.key for t in items]
@@ -122,8 +218,12 @@ def pick_default(items: list[Tunnel], wanted: str = "") -> str:
 
 def save_servers(items: list[Tunnel], default: str | None = None) -> None:
     default = pick_default(items, awgctl.DEFAULT_KEY if default is None else default)
-    _write_json(servers_path(), {"version": 1, "default": default,
-                                 "servers": [tunnel_to_dict(t) for t in items]})
+    data = {"version": 1, "default": default}
+    ip = SELF_IP or load_self_ip()
+    if ip:
+        data["self_ip"] = ip
+    data["servers"] = [tunnel_to_dict(t) for t in items]
+    _write_json(servers_path(), data)
 
 
 def apply(items: list[Tunnel], default: str | None = None) -> None:
@@ -142,6 +242,8 @@ def init_servers() -> list[Tunnel]:
     встроенного описания. Если сервер из файла убрали, обратно он не
     возвращается. Старый файл без "default" получает его: локальный awg2,
     пока он есть, иначе первый сервер."""
+    global SELF_IP
+    SELF_IP = load_self_ip() or SELF_IP
     items = load_servers()
     wanted = load_default()
     if not items:
@@ -271,8 +373,8 @@ def add_server(target: str, password: str, name: str, flag: str = "",
     existing = find_by_host(host)
     if existing and not update:
         raise AwgError("Сервер %s уже добавлен: %s" % (host, awgctl.server_label(existing) or existing.key))
-    if host == MAIN_IP:
-        raise AwgError("Это основной сервер — он уже в боте")
+    if is_self(host):
+        raise AwgError("Это сам сервер бота — он добавляется без SSH и пароля")
     name = (name or "").strip()[:32] or host
     tkey = existing.key if existing else (key or key_for_host(host))
     pub = bot_pubkey()
@@ -384,6 +486,67 @@ def add_server(target: str, password: str, name: str, flag: str = "",
         raise AwgError("%s: %s" % (e.__class__.__name__, e))
     finally:
         conn.close()
+
+
+def local_container_state(container: str = None) -> tuple[str, str]:
+    """('running'|'stopped'|'absent'|'nodocker', подробности) для контейнера на ЭТОМ сервере."""
+    import subprocess
+    container = container or CONTAINER
+    try:
+        p = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", container],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "nodocker", str(e)[:150]
+    out = p.stdout.decode("utf-8", "replace").strip()
+    err = p.stderr.decode("utf-8", "replace").strip()
+    if p.returncode == 0:
+        return ("running" if out == "true" else "stopped"), ""
+    if re.search(r"no such (object|container)", err, re.I):
+        return "absent", ""
+    return "nodocker", err[:150]
+
+
+def add_local(name: str, flag: str = "", state_fn=None, key: str | None = None) -> dict:
+    """Добавить в бот СЕБЯ: контейнер amnezia-awg2 на этом же сервере, через docker.sock,
+    без SSH и пароля. Ключ — прежний awg2, если свободен. Возвращает {"tunnel","port","peers"}."""
+    if local_server():
+        raise AwgError("Локальный сервер уже в боте: %s" %
+                       (awgctl.server_label(local_server()) or local_server().key))
+    st, why = (state_fn or local_container_state)(CONTAINER)
+    if st == "nodocker":
+        raise AwgError("Бот не достаёт до docker на этом сервере (%s). Нужен проброшенный "
+                       "/var/run/docker.sock." % (why or "docker недоступен"))
+    if st == "absent":
+        raise AwgError("На этом сервере нет контейнера <code>%s</code> — AmneziaWG здесь не установлен. "
+                       "Сначала поставь его приложением AmneziaVPN, потом добавь сервер снова." % CONTAINER)
+    if st == "stopped":
+        raise AwgError("Контейнер <code>%s</code> на этом сервере не запущен. Запусти его "
+                       "(<code>docker start %s</code>) и повтори." % (CONTAINER, CONTAINER))
+    name = (name or "").strip()[:32] or "Основной"
+    tkey = LOCAL_KEY if LOCAL_KEY not in TUNNELS else (key or "local")
+    host = SELF_IP or MAIN_IP or ""
+    t = Tunnel(key=tkey, container=CONTAINER, iface="awg0", conf=CONF, tool="awg", port=0,
+               obfuscated=True, vpn_container=CONTAINER, vpn_proto="awg", title="",
+               server=name, flag=(flag or "").strip()[:8], host=host, ssh="", moved_at=0,
+               vpn_desc="VPN %s" % name)
+    try:
+        conf_text, _, _ = awgctl.dexec(CONTAINER, "cat %s" % CONF)
+    except (AwgError, OSError) as e:
+        raise AwgError("Не прочитал %s в контейнере: %s" % (CONF, str(e)[:150]))
+    sc = awgctl.parse_conf(conf_text)
+    try:
+        lport = int(sc.params.get("ListenPort", ""))
+    except ValueError:
+        raise AwgError("В awg0.conf нет ListenPort")
+    ver = awgctl.protocol_version_for(t, {k: sc.params[k] for k in awgctl.AWG_PARAM_ORDER
+                                         if k in sc.params}) or "2"
+    t = dataclasses.replace(t, port=lport, title="AmneziaWG %s · порт %d" % (ver, lport))
+    cur = load_servers() or list(TUNNELS.values())
+    items = [o for o in cur if o.key != tkey] + [t]
+    save_servers(items)                       # default остаётся прежним; если его не было — первый
+    apply(items)
+    awgctl.audit("SERVER ADD LOCAL %s port=%d" % (tkey, lport))
+    return {"tunnel": t, "port": lport, "peers": len(sc.peers)}
 
 
 # --------------------------------------------------------------------------

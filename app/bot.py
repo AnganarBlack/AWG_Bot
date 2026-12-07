@@ -188,53 +188,102 @@ def dot(c: dict) -> str:
     return "⚪"
 
 
-def moved(c: dict) -> bool:
-    """Выходил на связь после переезда сервера на новый адрес — значит, у человека
-    уже конфиг с новым Endpoint (по старому адресу достучаться больше некуда)."""
-    return c["idle"] is not None and time.time() - c["idle"] >= awgctl.moved_at_of(TUNNELS.get(c.get("tunnel")))
-
-
-def has_move(tkey: str) -> bool:
-    """Был ли у сервера туннеля переезд — иначе фильтры «перешли/не перешли» пусты по смыслу."""
-    return awgctl.moved_at_of(TUNNELS.get(tkey)) > 0
-
-
-def ver_label(tkey: str) -> str:
-    # версия — из названия туннеля («AmneziaWG 3.1 · порт …»), а не по ключу:
-    # ключ при переездах сохраняется, а протокол за ним меняется
-    m = re.search(r"AmneziaWG (\d+\.\d+)", awgctl.tunnel_title(TUNNELS[tkey])) if tkey in TUNNELS else None
-    return m.group(1) if m else tkey
-
-
-def list_title(mode: str, tkey: str) -> str:
-    return {
-        "live": "Сейчас в сети",
-        "new": "%s NewIP — перешли на новый адрес" % ver_label(tkey),
-        "old": "Ещё не перешли на новый адрес",
-    }.get(mode, "Все конфиги")
+def list_title(mode: str) -> str:
+    return "Сейчас в сети" if mode == "live" else "Все конфиги"
 
 
 def main_menu(uid: int | None = None) -> types.InlineKeyboardMarkup:
-    kb = types.InlineKeyboardMarkup(row_width=2)
-    dk = awgctl.default_key() or "awg2"      # сервер по умолчанию: первый в списке, если основной убран
+    kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(types.InlineKeyboardButton("➕ Создать конфиг", callback_data="new"))
-    kb.add(
-        types.InlineKeyboardButton("📋 Все конфиги", callback_data="list:all:%s:0" % dk),
-        types.InlineKeyboardButton("🟢 Активные", callback_data="list:live:%s:0" % dk),
-    )
-    kb.add(types.InlineKeyboardButton("🧹 Не подключались 2 недели", callback_data="stale:%s:0" % dk))
-    kb.add(types.InlineKeyboardButton("🩺 Проверка целостности", callback_data="health"))
-    kb.add(types.InlineKeyboardButton("💾 Бэкапы", callback_data="backups"))
-    if uid is None or is_owner(uid):
-        kb.add(types.InlineKeyboardButton("📡 Мониторинг", callback_data="mon"),
-               types.InlineKeyboardButton("🖥 Серверы", callback_data="srv"))
-        kb.add(types.InlineKeyboardButton("👥 Доступ к боту", callback_data="access"))
+    kb.add(types.InlineKeyboardButton("📋 Все конфиги", callback_data="cfg"))
+    kb.add(types.InlineKeyboardButton("⚙️ Настройки", callback_data="set"))
     return kb
 
 
 def home_button(kb: types.InlineKeyboardMarkup) -> types.InlineKeyboardMarkup:
     kb.add(types.InlineKeyboardButton("🏠 В меню", callback_data="home"))
     return kb
+
+
+def back_home(kb: types.InlineKeyboardMarkup, back_cb: str, label: str = "◀ Назад") -> types.InlineKeyboardMarkup:
+    """Одна строка: на уровень выше + в главное меню."""
+    kb.row(types.InlineKeyboardButton(label, callback_data=back_cb),
+           types.InlineKeyboardButton("🏠 В меню", callback_data="home"))
+    return kb
+
+
+def settings_back(kb: types.InlineKeyboardMarkup) -> types.InlineKeyboardMarkup:
+    return back_home(kb, "set", "◀ Настройки")
+
+
+def server_pick_back(tkey: str) -> tuple[str, str]:
+    """Куда ведёт «назад» с экрана сервера: к выбору сервера, а если сервер один — в меню."""
+    if len(TUNNELS) > 1:
+        return "cfg", "◀ Серверы"
+    return "home", "◀ Меню"
+
+
+def server_back(kb: types.InlineKeyboardMarkup, tkey: str) -> types.InlineKeyboardMarkup:
+    """Назад с экрана «внутри сервера» (список, чистка, целостность) — на экран сервера."""
+    return back_home(kb, "cs:%s" % tkey, "◀ К серверу")
+
+
+def server_name(t) -> str:
+    return awgctl.server_label(t) or awgctl.tunnel_title(t)
+
+
+def render_settings(chat_id, mid, uid: int):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("💾 Бэкапы", callback_data="backups"))
+    if is_owner(uid):
+        kb.add(types.InlineKeyboardButton("📡 Мониторинг", callback_data="mon"))
+        kb.add(types.InlineKeyboardButton("🖥 Серверы", callback_data="srv"))
+        kb.add(types.InlineKeyboardButton("👥 Доступ к боту", callback_data="access"))
+    home_button(kb)
+    safe_edit(chat_id, mid, "⚙️ <b>Настройки</b>", kb)
+
+
+VPN_ONLY_KEYS = ("HeaderProtectionKey", "RandomTrailers")
+
+
+def port_and_note(t) -> tuple[int, str]:
+    """Порт и — только если есть настоящая особенность — пометка для экрана выбора сервера.
+    HeaderProtectionKey/RandomTrailers в живом awg0.conf: приложение AmneziaWG такой схемы
+    не понимает, подключаться надо через AmneziaVPN."""
+    try:
+        sc = awgctl.parse_conf(awgctl.read_file(t, t.conf))
+        port = int(str(sc.params.get("ListenPort", "")).strip())
+        if not 1 <= port <= 65535:
+            raise ValueError
+        note = "только AmneziaVPN" if any(k in sc.params for k in VPN_ONLY_KEYS) else ""
+        return port, note
+    except Exception:
+        return t.port, ""
+
+
+def render_cfg_pick(chat_id, mid):
+    """«📋 Все конфиги»: выбор сервера. Сервер один — сразу его экран."""
+    if len(TUNNELS) == 1:
+        render_server_hub(chat_id, mid, next(iter(TUNNELS)))
+        return
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    dk = awgctl.default_key()
+    for k, t in list(TUNNELS.items()):
+        kb.add(types.InlineKeyboardButton(("⭐ " if k == dk else "") + server_name(t),
+                                          callback_data="cs:%s" % k))
+    home_button(kb)
+    safe_edit(chat_id, mid, "📋 <b>Все конфиги</b>\n\nКакой сервер?", kb)
+
+
+def render_server_hub(chat_id, mid, tkey: str):
+    t = TUNNELS[tkey]
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("📋 Все конфиги", callback_data="list:all:%s:0" % tkey))
+    kb.add(types.InlineKeyboardButton("🟢 Активные", callback_data="list:live:%s:0" % tkey))
+    kb.add(types.InlineKeyboardButton("🧹 Не подключались 2 недели", callback_data="stale:%s:0" % tkey))
+    kb.add(types.InlineKeyboardButton("🩺 Проверка целостности", callback_data="health:%s" % tkey))
+    back_home(kb, *server_pick_back(tkey))
+    safe_edit(chat_id, mid, "📋 <b>%s</b>" % esc(server_name(t)), kb)
 
 
 def show_menu(chat_id, message_id=None, text=None):
@@ -384,24 +433,16 @@ def render_list(chat_id, message_id, mode: str, tkey: str, page: int):
         # второй сервер лежит — показываем это на месте списка, не ломая меню
         kb = types.InlineKeyboardMarkup(row_width=1)
         kb.add(types.InlineKeyboardButton("🔄 Повторить", callback_data="list:%s:%s:0" % (mode, tkey)))
-        for other in other_tunnels(tkey):
-            kb.add(types.InlineKeyboardButton(
-                "🔀 Показать: %s" % awgctl.tunnel_title(TUNNELS[other]),
-                callback_data="list:%s:%s:0" % (mode, other)))
-        home_button(kb)
+        server_back(kb, tkey)
         safe_edit(chat_id, message_id,
                   "📋 <b>%s</b>\n\n❌ Сервер недоступен: %s\n\nКонфиги на других "
                   "серверах это не затрагивает." % (esc(awgctl.server_label(t) or tkey), esc(e)), kb)
         return
-    if mode in ("new", "old") and not has_move(tkey):
-        mode = "all"
+    if mode != "live":
+        mode = "all"                 # прежние режимы «NewIP / не перешли» убраны
     if mode == "live":
         clients = [c for c in everyone
                    if c["idle"] is not None and c["idle"] < ONLINE_AFTER]
-    elif mode == "new":
-        clients = [c for c in everyone if moved(c)]
-    elif mode == "old":
-        clients = [c for c in everyone if not moved(c)]
     else:
         clients = everyone
     total = len(clients)
@@ -409,18 +450,12 @@ def render_list(chat_id, message_id, mode: str, tkey: str, page: int):
     page = max(0, min(page, pages - 1))
     chunk = clients[page * PAGE:(page + 1) * PAGE]
 
-    head = "📋 <b>%s</b>\n%s\n\n" % (list_title(mode, tkey), esc(awgctl.tunnel_title(t)))
+    head = "📋 <b>%s</b>\n%s\n\n" % (list_title(mode), esc(server_name(t)))
     head += "Всего: <b>%d</b>%s\nПо алфавиту, безымянные — в конце.\n" % (
         total, "" if mode == "all" else " из %d" % len(everyone)
     )
     if mode == "live":
         head += "Связь была меньше %d минут назад.\n" % (ONLINE_AFTER // 60)
-    if mode in ("new", "old"):
-        head += ("Перешёл — выходил на связь после переезда сервера на "
-                 "<code>%s</code> (%s). Остальным нужен свежий конфиг: кнопки в "
-                 "карточке уже выдают его с новым адресом.\n"
-                 % (awgctl.host_of(t),
-                    time.strftime("%d.%m.%Y", time.localtime(awgctl.moved_at_of(t)))))
     if not chunk:
         head += "\nПусто."
 
@@ -441,17 +476,10 @@ def render_list(chat_id, message_id, mode: str, tkey: str, page: int):
     if nav:
         kb.row(*nav)
 
-    for other in other_tunnels(tkey):
-        kb.add(types.InlineKeyboardButton(
-            "🔀 Показать: %s" % awgctl.tunnel_title(TUNNELS[other]),
-            callback_data="list:%s:%s:0" % (mode, other),
-        ))
     filters = [("all", "📋 Все"), ("live", "🟢 Активные")]
-    if has_move(tkey):
-        filters += [("new", "🆕 %s NewIP" % ver_label(tkey)), ("old", "⏳ Не перешли")]
     kb.row(*[types.InlineKeyboardButton(label, callback_data="list:%s:%s:0" % (m, tkey))
              for m, label in filters if m != mode])
-    home_button(kb)
+    server_back(kb, tkey)
     safe_edit(chat_id, message_id, head, kb)
 
 
@@ -479,9 +507,6 @@ def render_peer(chat_id, message_id, tkey: str, short: str):
         "Трафик: ↓%s ↑%s\n"
     ) % (dot(c), esc(c["name"]), c["ip"], esc(awgctl.tunnel_title(t)),
          human_idle(c["idle"]), human_bytes(c["rx"]), human_bytes(c["tx"]))
-    if has_move(tkey):
-        txt += ("Новый адрес: ✅ на связи после переезда\n" if moved(c) else
-                "Новый адрес: ⏳ после переезда на связь не выходил — нужен свежий конфиг\n")
 
     if rec:
         txt += "Создан ботом: %s\n" % time.strftime("%d.%m.%Y %H:%M", time.localtime(rec["created"]))
@@ -626,11 +651,7 @@ def render_stale(chat_id, mid, uid: int, tkey: str, page: int, cands=None):
     kb = types.InlineKeyboardMarkup(row_width=1)
 
     if not cands:
-        for other in other_tunnels(tkey):
-            kb.add(types.InlineKeyboardButton(
-                "🔀 Показать: %s" % awgctl.tunnel_title(TUNNELS[other]),
-                callback_data="stale:%s:0" % other))
-        home_button(kb)
+        server_back(kb, tkey)
         safe_edit(chat_id, mid,
                   "🧹 <b>Не подключались 2 недели</b>\n%s\n\nТаких конфигов нет: все "
                   "выходили на связь за последние 14 дней." % esc(awgctl.tunnel_title(t)), kb)
@@ -672,14 +693,10 @@ def render_stale(chat_id, mid, uid: int, tkey: str, page: int, cands=None):
     kb.add(types.InlineKeyboardButton(
         "☑ Отметить все" if off else "☐ Снять все",
         callback_data="stall:%s:%d:%d" % (tkey, 1 if off else 0, page)))
-    for other in other_tunnels(tkey):
-        kb.add(types.InlineKeyboardButton(
-            "🔀 Показать: %s" % awgctl.tunnel_title(TUNNELS[other]),
-            callback_data="stale:%s:0" % other))
     if chosen:
         kb.add(types.InlineKeyboardButton("🗑 Удалить отмеченные (%d)" % len(chosen),
                                           callback_data="stdel:%s" % tkey))
-    home_button(kb)
+    server_back(kb, tkey)
     safe_edit(chat_id, mid, txt, kb)
 
 
@@ -1072,45 +1089,37 @@ def route(c, chat_id, mid, data):
         if not open_tunnels:
             safe_edit(chat_id, mid,
                       "➕ <b>Новый конфиг</b>\n\nСоздавать не на чем: все туннели "
-                      "закрыты для новых выдач. Существующие конфиги при этом "
-                      "работают и управляются как обычно.",
+                      "закрыты для новых выдач.",
                       home_button(types.InlineKeyboardMarkup()))
             return
         kb = types.InlineKeyboardMarkup(row_width=1)
         dk = awgctl.default_key()
+        multi = len(TUNNELS) > 1
         open_tunnels = dict(sorted(open_tunnels.items(), key=lambda kv: 0 if kv[0] == dk else 1))
         for k, t in open_tunnels.items():
-            label = (awgctl.tunnel_title(t) if not awgctl.server_unavailable(t)
-                     else "%s · недоступен" % awgctl.server_label(t))
-            if k == dk and len(TUNNELS) > 1:
+            name = awgctl.server_label(t)
+            if awgctl.server_unavailable(t):
+                label = "%s · недоступен" % (name or t.port)
+            else:
+                port, note = port_and_note(t)
+                label = " · ".join(x for x in (name, str(port), note) if x)
+            if k == dk and multi:
                 label = "⭐ " + label
             kb.add(types.InlineKeyboardButton(label, callback_data="new_t:%s" % k))
         home_button(kb)
-        closed = [t for t in list(TUNNELS.values()) if not t.accepts_new]
-        multi = len({(t.ssh, t.ssh_port) for t in open_tunnels.values()}) > 1
-        lines = []
-        for t in open_tunnels.values():
-            if awgctl.server_unavailable(t):
-                port = t.port            # не ждём таймаута ради подписи
-            else:
-                port = awgctl.listen_port(t)
-            label = awgctl.server_label(t) if multi else ""
-            lines.append("• <b>%s</b>%s" % (
-                esc(label) + ", порт %d" % port if label else str(port),
-                " — %s" % esc(t.note) if t.note else ""))
-        txt = ("➕ <b>Новый конфиг</b>\n\nНа каком %s создать?\n\n%s\n\n"
-               "AmneziaWG 3.1, усиленная защита от обнаружения: к "
-               "каждому пакету добавляется хвост случайной длины, поэтому размеры "
-               "перестают складываться в узнаваемый рисунок, и сервер молчит в ответ "
-               "на прощупывание. Нужно свежее приложение — AmneziaWG 3.1 или "
-               "AmneziaVPN 5.0.1.5; старое к этому порту не подключится вообще."
-               % ("сервере" if multi else "туннеле", "\n".join(lines)))
-        if closed:
-            txt += ("\n\n🚫 Закрыты для новых выдач: %s. Уже выданные конфиги там "
-                    "работают, их видно в списке и ими можно управлять — но заводить "
-                    "новых людей туда больше не нужно."
-                    % ", ".join("<b>%d</b>" % awgctl.listen_port(t) for t in closed))
-        safe_edit(chat_id, mid, txt, kb)
+        safe_edit(chat_id, mid, "➕ <b>Новый конфиг</b>", kb)
+
+    elif head == "cfg":
+        bot.answer_callback_query(c.id)
+        render_cfg_pick(chat_id, mid)
+
+    elif head == "cs":
+        bot.answer_callback_query(c.id)
+        render_server_hub(chat_id, mid, parts[1])
+
+    elif head == "set":
+        bot.answer_callback_query(c.id)
+        render_settings(chat_id, mid, c.from_user.id)
 
     elif head == "new_t":
         bot.answer_callback_query(c.id)
@@ -1434,15 +1443,21 @@ def route(c, chat_id, mid, data):
 
     # ---------------- целостность ----------------
     elif head == "health":
+        # старая кнопка без сервера (из прежнего главного меню) — просто в меню
+        tkey = parts[1] if len(parts) > 1 else ""
+        if tkey not in TUNNELS:
+            bot.answer_callback_query(c.id)
+            show_menu(chat_id, mid)
+            return
         bot.answer_callback_query(c.id, "Проверяю…")
+        t = TUNNELS[tkey]
         lines = ["🩺 <b>Проверка целостности</b>\n"]
-        for k in list(TUNNELS):
-            try:
-                r = awgctl.integrity(k)
-            except AwgError as e:
-                lines.append("<b>%s</b>" % esc(awgctl.server_label(TUNNELS[k]) or TUNNELS[k].title))
-                lines.append("❌ %s\n" % esc(e))
-                continue
+        try:
+            r = awgctl.integrity(tkey)
+        except AwgError as e:
+            lines.append("<b>%s</b>" % esc(server_name(t)))
+            lines.append("❌ %s\n" % esc(e))
+        else:
             lines.append("<b>%s</b>" % esc(r["title"]))
             lines.append("файл %d · в памяти %d · в clientsTable %d" %
                          (r["file"], r["runtime"], r["table"]))
@@ -1458,19 +1473,13 @@ def route(c, chat_id, mid, data):
                     lines.append("⚠️ нет в clientsTable (приложение AmneziaVPN может стереть): %d"
                                  % len(r["file_not_table"]))
                 lines.append("")
-        if len(TUNNELS) == 1:
-            lines.append("Свободный адрес для следующего конфига: <code>%s</code>" % awgctl.next_free_ip())
-        else:
-            for k, t in list(TUNNELS.items()):
-                if not t.accepts_new:
-                    continue
+            if t.accepts_new:
                 try:
-                    free = awgctl.next_free_ip(k)
+                    lines.append("Свободный адрес для следующего конфига: <code>%s</code>"
+                                 % awgctl.next_free_ip(tkey))
                 except AwgError:
-                    continue
-                lines.append("Свободный адрес%s: <code>%s</code>" % (
-                    (" (%s)" % esc(awgctl.server_label(t))) if t.server else "", free))
-        safe_edit(chat_id, mid, "\n".join(lines), home_button(types.InlineKeyboardMarkup()))
+                    pass
+        safe_edit(chat_id, mid, "\n".join(lines), server_back(types.InlineKeyboardMarkup(), tkey))
 
     elif head == "backups":
         bot.answer_callback_query(c.id)
@@ -1481,7 +1490,7 @@ def route(c, chat_id, mid, data):
         txt += "\n".join("• <code>%s</code>" % esc(i) for i in items) or "Пока пусто."
         kb = types.InlineKeyboardMarkup()
         kb.add(types.InlineKeyboardButton("📸 Снять сейчас", callback_data="backup_now"))
-        home_button(kb)
+        settings_back(kb)
         safe_edit(chat_id, mid, txt, kb)
 
     elif head == "backup_now":
@@ -1495,6 +1504,11 @@ def route(c, chat_id, mid, data):
             bot.answer_callback_query(c.id, "Только владелец бота")
             return
         route_access(c, chat_id, mid, head, parts)
+
+    else:
+        # кнопка из очень старого меню, которой больше нет, — просто главное меню
+        bot.answer_callback_query(c.id)
+        show_menu(chat_id, mid)
 
 
 def render_access(chat_id, mid, note: str = ""):
@@ -1519,7 +1533,7 @@ def render_access(chat_id, mid, note: str = ""):
             continue
         kb.add(types.InlineKeyboardButton("➖ Убрать %s" % admin_label(a)[:28],
                                           callback_data="revoke1:%s" % a))
-    home_button(kb)
+    settings_back(kb)
     safe_edit(chat_id, mid, txt, kb)
 
 
@@ -1615,7 +1629,7 @@ def render_servers(chat_id, mid, note: str = "") -> None:
     if len(TUNNELS) > 1:
         btns.append(types.InlineKeyboardButton("➖ Удалить сервер", callback_data="srv_rm"))
     kb.row(*btns)
-    home_button(kb)
+    settings_back(kb)
     safe_edit(chat_id, mid, "\n".join(lines), kb)
 
 
@@ -1829,6 +1843,35 @@ def route_servers(c, chat_id, mid, head, parts) -> None:
                         esc(awgctl.server_label(t) or k), esc(user)))
 
 
+def add_local_server(uid, chat_id, mid, name, flag) -> None:
+    """«➕» на собственный адрес бота: без SSH и пароля, через docker.sock."""
+    safe_edit(chat_id, mid, "⏳ <b>Добавляю сервер %s</b>\n\nИщу контейнер на этом сервере…" % esc(name),
+              types.InlineKeyboardMarkup())
+    host = servers.SELF_IP or servers.MAIN_IP
+    try:
+        res = servers.add_local(name, flag)
+    except AwgError as e:
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.row(types.InlineKeyboardButton("🔁 Заново", callback_data="srv_add"),
+               types.InlineKeyboardButton("🖥 Серверы", callback_data="srv"))
+        safe_edit(chat_id, mid, "❌ <b>Сервер не добавлен</b>\n%s" % e, kb)
+        return
+    t = res["tunnel"]
+    arch = servers.find_archive(host) if host else None
+    arch = arch or servers.find_archive(t.key)
+    restored = 0
+    if arch and arch[1].get("key") == t.key:
+        restored = servers.restore_state(STATE, *arch)
+        if restored:
+            save_state()
+    render_servers(chat_id, mid, note=(
+        "✅ <b>Сервер %s добавлен как локальный</b>\nAmneziaWG: порт %d, пиров %d. "
+        "SSH не использовался.%s" % (
+            esc(awgctl.server_label(t) or t.key), res["port"], res["peers"],
+            ("\nВернул записи бота о %d конф." % restored) if restored else "")))
+    notify_admins("➕ Добавлен сервер %s" % esc(awgctl.server_label(t) or t.key), except_uid=uid)
+
+
 def server_dialog(m, p: dict) -> None:
     """Шаги «➕ Добавить сервер». Сообщение с паролем удаляется сразу, пароль
     живёт только в локальной переменной на время подключения."""
@@ -1848,25 +1891,32 @@ def server_dialog(m, p: dict) -> None:
     try:
         if what == "srv_host":
             user, host, port = servers.parse_target(text)
-            if host == servers.MAIN_IP or servers.find_by_host(host):
+            local = servers.is_self(host)
+            if (local and servers.local_server()) or servers.find_by_host(host):
                 raise AwgError("Сервер <code>%s</code> уже в боте" % host)
-            p.update(what="srv_name", target=text.strip(), host=host)
+            p.update(what="srv_name", target=text.strip(), host=host, local=local)
             PENDING[uid] = p
-            _srv_prompt(chat_id, mid, "➕ <b>Новый сервер</b> <code>%s</code> · шаг 2 из 4\n\n"
-                        "Как его называть в боте? Например <code>Амстердам</code>." % host)
+            _srv_prompt(chat_id, mid, "➕ <b>Новый сервер</b> <code>%s</code> · шаг 2 из %d\n\n"
+                        "%sКак его называть в боте? Например <code>Амстердам</code>."
+                        % (host, 3 if local else 4,
+                           "Это сам сервер бота: SSH и пароль не нужны, возьму контейнер "
+                           "по docker.\n\n" if local else ""))
         elif what == "srv_name":
             name = text.strip()[:32]
             if not name or "<" in name or ">" in name:
                 raise AwgError("Нужно короткое название без угловых скобок")
             p.update(what="srv_flag", name=name)
             PENDING[uid] = p
-            _srv_prompt(chat_id, mid, "➕ <b>%s</b> · шаг 3 из 4\n\nПришли <b>флаг</b> эмодзи, "
-                        "например 🇳🇱, или «-», если без флага." % esc(name))
+            _srv_prompt(chat_id, mid, "➕ <b>%s</b> · шаг 3 из %d\n\nПришли <b>флаг</b> эмодзи, "
+                        "например 🇳🇱, или «-», если без флага." % (esc(name), 3 if p.get("local") else 4))
         elif what == "srv_flag":
             flag = text.strip()
             flag = "" if flag in ("-", "—") else flag
             if len(flag) > 8 or " " in flag or "<" in flag:
                 raise AwgError("Флаг — один эмодзи или «-»")
+            if p.get("local"):
+                add_local_server(uid, chat_id, mid, p["name"], flag)
+                return
             p.update(what="srv_pass", flag=flag)
             PENDING[uid] = p
             _srv_prompt(chat_id, mid, "➕ <b>%s %s</b> · шаг 4 из 4\n\nПришли <b>пароль</b> "
@@ -2162,7 +2212,7 @@ def render_monitor(chat_id, mid, note: str = "") -> None:
         "Порог РФ: %s" % thr,
         callback_data="mon:threshold"))
     kb.add(types.InlineKeyboardButton("🔄 Проверить сейчас", callback_data="mon:now"))
-    home_button(kb)
+    settings_back(kb)
     safe_edit(chat_id, mid, txt, kb)
 
 
@@ -2438,6 +2488,10 @@ def main():
         servers.init_servers()
     except Exception:
         log.error("servers.json: %s — работаю со встроенным списком", traceback.format_exc())
+    try:
+        servers.ensure_self_ip()
+    except Exception:
+        log.error("свой адрес не определён: %s", traceback.format_exc())
     save_state()
     # снять живые рукопожатия сразу, не дожидаясь первого круга сторожа: если
     # контейнер туннеля перезапустится раньше, эти времена уже не восстановить

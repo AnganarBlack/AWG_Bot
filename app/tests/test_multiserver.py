@@ -298,9 +298,10 @@ class TestBotMultiServer(Base):
         self.b.bot.answer_callback_query = lambda *a, **k: None
         self.b.route(c, 1, 2, "new")
         text, kb = self.edits[-1]
-        self.assertIn("На каком сервере", text)
-        self.assertIn("Финляндия", text)
-        self.assertIn("Рига", text)
+        self.assertEqual(text, "➕ <b>Новый конфиг</b>")
+        labels = " | ".join(t for t, _ in self.buttons(kb))
+        self.assertIn("Финляндия", labels)
+        self.assertIn("Рига", labels)
         cbs = [cb for _, cb in self.buttons(kb)]
         self.assertIn("new_t:awg2", cbs)
         self.assertIn("new_t:riga", cbs)
@@ -318,8 +319,8 @@ class TestBotMultiServer(Base):
         text, kb = self.edits[-1]
         self.assertIn("недоступен", text)
         cbs = [cb for _, cb in self.buttons(kb)]
-        self.assertIn("list:all:awg2:0", cbs)
-        self.b.render_list(1, 2, "new", "riga", 0)        # не падает и для фильтров
+        self.assertIn("cs:riga", cbs)                      # назад — на экран сервера
+        self.b.render_list(1, 2, "new", "riga", 0)        # не падает и для старых фильтров
 
     def test_monitor_runs_per_server(self):
         import tempfile

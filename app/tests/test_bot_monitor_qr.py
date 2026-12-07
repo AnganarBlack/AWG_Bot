@@ -16,16 +16,26 @@ class TestMonitorMenu(unittest.TestCase):
     def test_owner_sees_monitor_button(self):
         botmod.STATE["owner"] = 66493882
         botmod.STATE["admins"] = [66493882]
-        kb = botmod.main_menu(66493882)
-        labels = [b.text for row in kb.keyboard for b in row]
+        labels = []
+        orig = botmod.safe_edit
+        botmod.safe_edit = lambda chat, mid, text, kb: labels.extend(b.text for row in kb.keyboard for b in row)
+        try:
+            botmod.render_settings(1, 2, 66493882)
+        finally:
+            botmod.safe_edit = orig
         self.assertIn("📡 Мониторинг", labels)
         self.assertIn("👥 Доступ к боту", labels)
 
     def test_non_owner_admin_does_not_see_monitor(self):
         botmod.STATE["owner"] = 66493882
         botmod.STATE["admins"] = [66493882, 1]
-        kb = botmod.main_menu(1)
-        labels = [b.text for row in kb.keyboard for b in row]
+        labels = []
+        orig = botmod.safe_edit
+        botmod.safe_edit = lambda chat, mid, text, kb: labels.extend(b.text for row in kb.keyboard for b in row)
+        try:
+            botmod.render_settings(1, 2, 1)
+        finally:
+            botmod.safe_edit = orig
         self.assertNotIn("📡 Мониторинг", labels)
         self.assertNotIn("👥 Доступ к боту", labels)
 
