@@ -167,7 +167,9 @@ class TestRemoteMonitor(Base):
         cfg["server"] = "🇱🇻 Рига"
         snap = monitor.probe_local(lambda argv: awgctl.remote_run(RIGA, argv), cfg)
         self.assertEqual(snap.health, "unreachable")
-        alerts = monitor.tick_local(1000.0, cfg, monitor.Runtime(), snap)
+        rt = monitor.Runtime()
+        self.assertEqual(monitor.tick_local(1000.0, cfg, rt, snap), [])
+        alerts = monitor.tick_local(1060.0, cfg, rt, snap)
         self.assertEqual(len(alerts), 1)
         self.assertIn("Рига", alerts[0].text)
         self.assertIn("SSH", alerts[0].text)
@@ -346,6 +348,8 @@ class TestBotMultiServer(Base):
             self.assertIn("Рига", note)
             self.assertTrue(os.path.exists(os.path.join(d, "monitor_state.json")))
             self.assertTrue(os.path.exists(os.path.join(d, "monitor_state.riga.json")))
+            self.assertEqual(len(sent), 0)                    # один обрыв SSH ещё не тревога
+            b.run_monitor_once(force=True)
             self.assertEqual(len(sent), 1)
             self.assertIn("Рига", sent[0].text)
             b.render_monitor(1, 2)
@@ -405,10 +409,10 @@ class TestRuBackoff(TestBotMultiServer):
         b.run_monitor_once(now=10000.0)
         b._LAST_RU_CALL[0] = 0.0
         b.run_monitor_once(now=10005.0)          # через такт — не повторяем
-        self.assertEqual(len(calls), 2)          # check-udp и запасной check-tcp
+        self.assertEqual(len(calls), 3)          # check-udp, ping и tcp — все три упали
         b._LAST_RU_CALL[0] = 0.0
         b.run_monitor_once(now=10000.0 + b.RU_RETRY_SEC + 1)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 6)
 
     def test_ru_checks_of_two_servers_are_spaced(self):
         b = self.b

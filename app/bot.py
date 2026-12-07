@@ -2347,7 +2347,7 @@ def _monitor_tunnel_once(tkey: str, base: dict, force: bool, now: float) -> str:
     if due_ru:
         _LAST_RU_CALL[0] = time.time()
         nodes = None
-        udp, tcp, udp_err, tcp_err = None, None, None, None
+        udp, tcp, ping, udp_err, tcp_err, ping_err = None, None, None, None, None, None
         try:
             nodes = monitor.resolve_ru_nodes(cfg)
             udp = monitor.run_ru_check(host, int(cfg["expected_port"]), nodes)
@@ -2355,12 +2355,22 @@ def _monitor_tunnel_once(tkey: str, base: dict, force: bool, now: float) -> str:
             udp_err = e
             log.warning("проверка из РФ (udp) не удалась (%s): %s", tkey, e)
         if cfg.get("ru_tcp_enabled", True):
-            # TCP на SSH-порт: UDP к AWG всегда «молчит», блокировку IP по нему не увидеть;
-            # заодно запасной путь, когда check-udp у check-host сломан
+            # ping + tcp (SSH-порт): UDP к AWG при DisableCookies всегда «молчит»,
+            # по нему блокировку IP не увидеть. Тревога — только если ни одна нода
+            # не достучалась ни по ICMP, ни по TCP (см. ru_ip_blocked).
             try:
                 if nodes is None:
                     nodes = monitor.resolve_ru_nodes(cfg)
                 if udp is not None:
+                    time.sleep(RU_TCP_GAP_SEC)
+                ping = monitor.run_ru_check(host, 0, nodes, kind="ping")
+            except Exception as e:
+                ping_err = e
+                log.warning("проверка из РФ (ping) не удалась (%s): %s", tkey, e)
+            try:
+                if nodes is None:
+                    nodes = monitor.resolve_ru_nodes(cfg)
+                if udp is not None or ping is not None:
                     time.sleep(RU_TCP_GAP_SEC)
                 tcp = monitor.run_ru_check(host, int(cfg["tcp_port"]), nodes, kind="tcp")
             except Exception as e:
@@ -2369,22 +2379,22 @@ def _monitor_tunnel_once(tkey: str, base: dict, force: bool, now: float) -> str:
         _LAST_RU_CALL[0] = time.time()
         if gone():
             return ""
-        if udp is None and tcp is None:
-            err = udp_err or tcp_err or "нет ответа"
+        if udp is None and tcp is None and ping is None:
+            err = udp_err or tcp_err or ping_err or "нет ответа"
             _dispatch_alerts(monitor.tick_ru_api(now, cfg, rt, str(err)), rt)
             notes.append("РФ: сбой запроса (%s)" % err)
             # сбой API — не повод долбить check-host каждые 5 секунд: следующая
             # попытка через RU_RETRY_SEC, а не на следующем такте цикла
             rt.last_ru_ts = now - base["ru_interval_sec"] + RU_RETRY_SEC
         else:
-            alerts = monitor.tick_ru(now, cfg, rt, udp or {}, host, tcp)
+            alerts = monitor.tick_ru(now, cfg, rt, udp or {}, host, tcp, ping)
             _dispatch_alerts(alerts, rt)
             failed = monitor.ru_hard_fail(udp, cfg["ru_threshold"]) if udp else False
-            blocked = monitor.tcp_blocked(tcp, cfg["ru_threshold"]) if tcp else False
+            blocked = monitor.ru_ip_blocked(tcp, ping, cfg["ru_threshold"])
             notes.append("РФ: %s, нод %d, серия отказов %d%s" % (
-                "жёсткий отказ" if failed else "IP недоступен (tcp)" if blocked else "без жёстких отказов",
-                len(udp or tcp or {}), rt.ru_fail_streak,
-                " (check-udp не отвечает, только tcp)" if udp is None else ""))
+                "жёсткий отказ" if failed else "IP недоступен" if blocked else "без жёстких отказов",
+                len(udp or tcp or ping or {}), rt.ru_fail_streak,
+                " (check-udp не отвечает, запасной путь)" if udp is None else ""))
     if gone():
         return ""
     monitor.save_runtime(path, rt)

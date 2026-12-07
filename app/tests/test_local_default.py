@@ -303,9 +303,12 @@ class TestMonitorAfterRemoval(LocalBase):
         def chk(host, port, nodes, kind="udp"):
             if kind == "udp":
                 return udp(nodes)
+            if kind == "ping":
+                if mode["tcp"] == "blocked":
+                    return {n: [[["TIMEOUT", 3.0, host]]] for n in nodes}
+                return {n: [[["OK", 0.03, host]]] for n in nodes}
             if mode["tcp"] == "blocked":
-                return {"ru1": [{"error": "Connection timed out"}], "ru2": [{"error": "Connection timed out"}],
-                        "ru3": [{"address": host, "time": 0.04}]}
+                return {n: [{"error": "Connection timed out"}] for n in nodes}
             return {n: [{"address": host, "time": 0.04}] for n in nodes}
         monitor.run_ru_check = chk
         b.run_monitor_once(now=70000.0)
@@ -315,7 +318,7 @@ class TestMonitorAfterRemoval(LocalBase):
         fails = [a for a in self.sent if a.key == "ru" and a.kind == "fail"]
         self.assertEqual(len(fails), 1)
         self.assertIn("Недоступен из РФ", fails[0].text)
-        self.assertIn("check-tcp", fails[0].text)
+        self.assertIn("ping и tcp", fails[0].text)
         b._LAST_RU_CALL[0] = 0.0
         b.run_monitor_once(now=70000.0 + 1800)                   # тревога держится — без повторов
         self.assertEqual(len([a for a in self.sent if a.kind == "fail"]), 1)
@@ -323,6 +326,26 @@ class TestMonitorAfterRemoval(LocalBase):
         b._LAST_RU_CALL[0] = 0.0
         b.run_monitor_once(now=70000.0 + 2700)
         self.assertEqual(len([a for a in self.sent if a.key == "ru" and a.kind == "recover"]), 1)
+
+    def test_tcp_timeout_on_some_nodes_is_not_an_ip_block(self):
+        """Как живая Рига: часть нод не открывает SSH, другие открывают за 50 мс."""
+        b = self.b
+        self.sent.clear()
+        def chk(host, port, nodes, kind="udp"):
+            if kind == "udp":
+                return {n: [{"address": "x", "timeout": 1}] for n in nodes}
+            if kind == "ping":
+                return {n: [[["TIMEOUT", 3.0, host]]] for n in nodes}   # ICMP на Риге отфильтрован
+            # ru2 жив, ru1 и ru3 — таймаут: раньше это была бы ложная тревога
+            return {"ru1": [{"error": "Connection timed out"}],
+                    "ru2": [{"address": host, "time": 0.05}],
+                    "ru3": [{"error": "Connection timed out"}]}
+        monitor.run_ru_check = chk
+        b._LAST_RU_CALL[0] = 0.0
+        b.run_monitor_once(now=110000.0)
+        b._LAST_RU_CALL[0] = 0.0
+        b.run_monitor_once(now=110000.0 + 900)
+        self.assertEqual([a for a in self.sent if a.key == "ru"], [])
 
     def test_check_udp_broken_falls_back_to_tcp(self):
         b = self.b
@@ -332,7 +355,7 @@ class TestMonitorAfterRemoval(LocalBase):
             return {n: [{"address": host, "time": 0.04}] for n in nodes}
         monitor.run_ru_check = chk
         note = b.run_monitor_once(now=80000.0)
-        self.assertIn("только tcp", note)
+        self.assertIn("запасной путь", note)
         self.assertEqual(self.sent, [])
         rt = monitor.load_runtime(b.monitor_state_path("awg2"))
         self.assertEqual(rt.ru_api_fail_streak, 0)
@@ -363,6 +386,18 @@ class TestMonitorAfterRemoval(LocalBase):
 
 
 class TestMonitorUnits(unittest.TestCase):
+    def test_local_ssh_blip_needs_two_ticks(self):
+        from monitor import LocalSnapshot
+        rt, cfg = monitor.Runtime(), monitor.default_config()
+        snap = LocalSnapshot(unreachable=True, error="timeout")
+        self.assertEqual(monitor.tick_local(1, cfg, rt, snap), [])
+        self.assertEqual(rt.local_health, "ok")
+        al = monitor.tick_local(2, cfg, rt, snap)
+        self.assertEqual(len(al), 1)
+        self.assertEqual(al[0].kind, "fail")
+        self.assertIn("не отвечает по SSH", al[0].text)
+        self.assertEqual(rt.local_health, "unreachable")
+
     def test_classify_tcp(self):
         c = monitor.classify_tcp_result
         self.assertEqual(c([{"address": "1.2.3.4", "time": 0.03}]), "ok")
@@ -375,10 +410,12 @@ class TestMonitorUnits(unittest.TestCase):
     def test_tcp_blocked_threshold(self):
         ok, bad = [{"address": "x", "time": 0.1}], [{"error": "Connection timed out"}]
         self.assertFalse(monitor.tcp_blocked({"a": ok, "b": ok, "c": bad}))       # одна нода — это её маршрут
-        self.assertTrue(monitor.tcp_blocked({"a": ok, "b": bad, "c": bad}))
+        self.assertFalse(monitor.tcp_blocked({"a": ok, "b": bad, "c": bad}))      # живой ответ одной ноды — IP достижим
         self.assertFalse(monitor.tcp_blocked({"a": None, "b": None}))
+        self.assertFalse(monitor.tcp_blocked({"a": bad, "b": bad, "c": None}))    # неполный замер, не большинство
         self.assertFalse(monitor.tcp_blocked({"a": ok, "b": bad}, "all"))
         self.assertTrue(monitor.tcp_blocked({"a": bad, "b": bad}, "all"))
+        self.assertTrue(monitor.tcp_blocked({"a": bad, "b": bad, "c": bad}))
 
     def test_udp_silence_is_still_not_an_alarm(self):
         silent = {n: [{"address": "x", "timeout": 1}] for n in "abc"}
@@ -400,6 +437,23 @@ class TestMonitorUnits(unittest.TestCase):
         rt = monitor.Runtime(ru_api_alarm=True, ru_cause="tcp")
         self.assertTrue(monitor.Runtime.from_json(rt.to_json()).ru_api_alarm)
         self.assertEqual(monitor.Runtime.from_json({"local_health": "ok"}).ru_api_fail_streak, 0)   # старый файл
+
+    def test_classify_ping_and_combined_block(self):
+        ok_ping = [[["OK", 0.03, "x"], ["OK", 0.03]]]
+        bad_ping = [[["TIMEOUT", 3.0, "x"], ["TIMEOUT", 3.0]]]
+        self.assertEqual(monitor.classify_ping_result(ok_ping), "ok")
+        self.assertEqual(monitor.classify_ping_result(bad_ping), "blocked")
+        self.assertEqual(monitor.classify_ping_result(None), "unknown")
+        tcp_ok, tcp_bad = [{"address": "x", "time": 0.05}], [{"error": "Connection timed out"}]
+        # ICMP отфильтрован, но TCP с одной ноды проходит — это не блокировка IP
+        self.assertFalse(monitor.ru_ip_blocked(
+            {"a": tcp_bad, "b": tcp_ok, "c": tcp_bad},
+            {"a": bad_ping, "b": bad_ping, "c": bad_ping}))
+        self.assertTrue(monitor.ru_ip_blocked(
+            {"a": tcp_bad, "b": tcp_bad, "c": tcp_bad},
+            {"a": bad_ping, "b": bad_ping, "c": bad_ping}))
+        self.assertFalse(monitor.ru_ip_inconclusive({"a": tcp_ok}, {"a": bad_ping}))
+        self.assertTrue(monitor.ru_ip_inconclusive({"a": tcp_bad, "b": None, "c": None}, None))
 
     def test_run_ru_check_tcp_url(self):
         seen = []

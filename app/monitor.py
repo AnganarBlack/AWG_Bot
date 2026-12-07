@@ -11,6 +11,14 @@ DisableCookies=on сервер намеренно молчит на постор
 только при жёстких отказах (connection refused, network unreachable и т.п.)
 на большинстве (или всех) нодах два замера подряд.
 
+Дополнительно check-ping и check-tcp (обычно SSH-порт) показывают, достучались
+ли ноды до самого IP. Тревога «недоступен из РФ» — только когда НИ ОДНА нода
+не достучалась (ни ICMP, ни TCP) и при этом есть достаточно завершённых ответов
+(не меньше трёх, или всех запрошенных, если их меньше) два замера подряд.
+Одна-две ноды с таймаутом при живом ответе других — это маршрут этой ноды
+(fail2ban/MaxStartups/сеть), а не блокировка адреса; неполный ответ API тоже
+не считается отказом большинства.
+
 Оповещения — по смене состояния, без спама. Recovery содержит длительность
 простоя. Интервалы, ноды и порог задаются в конфиге (меню бота).
 """
@@ -34,7 +42,10 @@ DEFAULT_RU_NODES = (
     "ru1.node.check-host.net",
     "ru2.node.check-host.net",
     "ru3.node.check-host.net",
+    "ru4.node.check-host.net",
+    "ru5.node.check-host.net",
 )
+MIN_RU_SAMPLE = 3               # меньше завершённых ответов — не делаем вывода о блокировке
 DEFAULT_RU_THRESHOLD = "most"   # "most" | "all"
 DEFAULT_RU_CONSECUTIVE = 2
 CHECK_HOST = "https://check-host.net"
@@ -274,16 +285,96 @@ def classify_tcp_result(node_payload: Any) -> str:
     return "blocked" if blocked else "unknown"
 
 
-def tcp_blocked(results: dict[str, Any] | None, threshold: str = "most") -> bool:
-    """True, если по порогу ноды не смогли соединиться по TCP. Unknown не в счёт."""
-    classes = [classify_tcp_result(v) for v in (results or {}).values()]
-    known = [c for c in classes if c != "unknown"]
-    if not known:
+def classify_ping_result(node_payload: Any) -> str:
+    """ok | blocked | unknown для ответа check-ping одной ноды.
+
+    Формат check-host: ``[[['OK', rtt, ip], ['TIMEOUT', 3.0], ...]]``. Достаточно
+    одного OK. Все TIMEOUT — blocked. Нет данных / ошибка API — unknown."""
+    if node_payload is None:
+        return "unknown"
+    if isinstance(node_payload, dict):
+        if node_payload.get("error"):
+            if _TCP_BLOCK_RE.search(str(node_payload["error"])):
+                return "blocked"
+            return "unknown"
+        return "unknown"
+    probes = node_payload
+    if isinstance(node_payload, list) and node_payload and isinstance(node_payload[0], list):
+        first = node_payload[0]
+        if first and isinstance(first[0], list):
+            probes = first
+    if not isinstance(probes, list) or not probes:
+        return "unknown"
+    saw_ok = saw_fail = False
+    for it in probes:
+        if not isinstance(it, (list, tuple)) or not it:
+            continue
+        st = str(it[0]).upper()
+        if st == "OK":
+            saw_ok = True
+        elif st in ("TIMEOUT", "TIMEOUT_FILTERED", "MALFORMED"):
+            saw_fail = True
+    if saw_ok:
+        return "ok"
+    return "blocked" if saw_fail else "unknown"
+
+
+def node_reaches(tcp_payload: Any = None, ping_payload: Any = None) -> str:
+    """ok, если нода достучалась хоть одним способом; blocked — оба известные отказали
+    (или один отказал, а второго нет); иначе unknown."""
+    tcp = classify_tcp_result(tcp_payload) if tcp_payload is not None else "unknown"
+    # tcp_payload None vs missing: classify_tcp_result(None) is unknown; if the key
+    # exists with None, same. If ping_payload is provided as None, unknown.
+    ping = classify_ping_result(ping_payload) if ping_payload is not None else "unknown"
+    if tcp == "ok" or ping == "ok":
+        return "ok"
+    if tcp == "blocked" or ping == "blocked":
+        return "blocked"
+    return "unknown"
+
+
+def ru_ip_blocked(tcp: dict[str, Any] | None = None,
+                  ping: dict[str, Any] | None = None,
+                  threshold: str = "most") -> bool:
+    """Адрес недоступен из РФ: ни одна нода не достучалась, и отказов достаточно.
+
+    Один успешный TCP или ping с любой ноды снимает тревогу: значит IP из России
+    достижим, а таймауты остальных — их маршрут (или фильтр SSH/ICMP). Неполные
+    ответы (None, ошибка API) в счёт большинства не идут; вывода нет, пока нет
+    хотя бы MIN_RU_SAMPLE завершённых ответов (или всех запрошенных, если нод меньше).
+    """
+    names = set(tcp or {}) | set(ping or {})
+    if not names:
         return False
-    fails = sum(1 for c in known if c == "blocked")
+    classes = [node_reaches((tcp or {}).get(n), (ping or {}).get(n)) for n in names]
+    oks = sum(1 for c in classes if c == "ok")
+    fails = sum(1 for c in classes if c == "blocked")
+    known = oks + fails
+    if oks:
+        return False
+    need = min(MIN_RU_SAMPLE, len(names))
+    if known < need:
+        return False
     if threshold == "all":
-        return fails == len(known)
-    return fails * 2 > len(known)
+        return fails == known and fails > 0
+    return fails * 2 > known
+
+
+def tcp_blocked(results: dict[str, Any] | None, threshold: str = "most") -> bool:
+    """Совместимость: только check-tcp, с теми же правилами, что ru_ip_blocked."""
+    return ru_ip_blocked(tcp=results, ping=None, threshold=threshold)
+
+
+def ru_ip_inconclusive(tcp: dict[str, Any] | None, ping: dict[str, Any] | None) -> bool:
+    """Нельзя судить: нет успехов, но и готовых отказов меньше минимума."""
+    names = set(tcp or {}) | set(ping or {})
+    if not names:
+        return True
+    classes = [node_reaches((tcp or {}).get(n), (ping or {}).get(n)) for n in names]
+    if any(c == "ok" for c in classes):
+        return False
+    known = sum(1 for c in classes if c != "unknown")
+    return known < min(MIN_RU_SAMPLE, len(names))
 
 
 def list_ru_nodes(http_get: Callable[[str], Any] | None = None) -> list[str]:
@@ -361,7 +452,9 @@ class Runtime:
     last_ru_ts: float = 0.0
     last_ru_results: dict = field(default_factory=dict)
     last_tcp_results: dict = field(default_factory=dict)
+    last_ping_results: dict = field(default_factory=dict)
     ru_cause: str = ""                  # "udp" | "tcp": чем вызвана тревога из РФ
+    local_unreach_streak: int = 0       # подряд неответов по SSH; тревога со второго
     # сам check-host не отвечает (HTTP 500 и т. п.) — отдельная тревога «проверка не работает»
     ru_api_fail_streak: int = 0
     ru_api_since: float | None = None
@@ -493,6 +586,14 @@ def tick_local(now: float, cfg: dict, rt: Runtime, snap: LocalSnapshot) -> list[
     if snap.container_exists:
         rt.last_restart_count = snap.restart_count
 
+    if health == "unreachable":
+        rt.local_unreach_streak += 1
+        if rt.local_unreach_streak < 2 and prev == "ok":
+            # один обрыв SSH (рестарт бота, краткий таймаут) — ещё не авария
+            health = "ok"
+    else:
+        rt.local_unreach_streak = 0
+
     if health != "ok" and prev == "ok":
         rt.local_since = now
         text = format_local_fail(health, snap, cfg)
@@ -563,46 +664,56 @@ def _ru_api_ok(now: float, cfg: dict, rt: Runtime) -> list[Alert]:
     return alerts
 
 
-def format_tcp_fail(tcp: dict, cfg: dict, host: str) -> str:
+def format_tcp_fail(tcp: dict, cfg: dict, host: str, ping: dict | None = None) -> str:
     fails = []
-    for node, payload in tcp.items():
+    for node, payload in (tcp or {}).items():
         if classify_tcp_result(payload) == "blocked":
-            fails.append("• %s — %s" % (node.split(".")[0], _short_result(payload)))
-    threshold = "все" if cfg.get("ru_threshold") == "all" else "большинство"
+            fails.append("• %s (tcp) — %s" % (node.split(".")[0], _short_result(payload)))
+    for node, payload in (ping or {}).items():
+        if classify_ping_result(payload) == "blocked":
+            fails.append("• %s (ping) — %s" % (node.split(".")[0], _short_result(payload)))
     return (
         ("🚨 <b>Недоступен из РФ: %s%s</b>\n" % (host, _srv(cfg))) +
-        "check-tcp <code>%s:%s</code> не проходит с российских нод (порог — %s, %s замера подряд).\n"
+        "Ни одна российская нода check-host не достучалась до адреса "
+        "(ping и tcp <code>%s:%s</code>; нужно несколько полных замеров подряд).\n"
         "%s\n\n"
-        "Похоже на блокировку IP или сбой сети на сервере. Это про сам адрес, не про AWG: "
-        "VPN из России работать не будет."
-        % (host, cfg.get("tcp_port"), threshold, cfg.get("ru_consecutive") or 2,
-           "\n".join(fails) or "нет подробностей")
+        "Это про достижимость IP, не про рукопожатие AWG."
+        % (host, cfg.get("tcp_port"), "\n".join(fails) or "нет подробностей")
     )
 
 
+def _store_results(slot: dict, raw: dict | None) -> None:
+    if raw is None:
+        return
+    slot.clear()
+    slot.update({
+        k: (v if isinstance(v, (dict, list, str, int, type(None))) else str(v))
+        for k, v in raw.items()
+    })
+
+
 def tick_ru(now: float, cfg: dict, rt: Runtime, results: dict, host: str,
-            tcp: dict | None = None) -> list[Alert]:
-    """results — ответы check-udp, tcp — ответы check-tcp (None — не проверялось).
-    Тревога, если жёсткий отказ по UDP или большинство нод не достучалось по TCP."""
+            tcp: dict | None = None, ping: dict | None = None) -> list[Alert]:
+    """results — check-udp, tcp/ping — достижимость IP. Тревога, если жёсткий отказ
+    UDP или адрес не доступен ни с одной ноды (см. ru_ip_blocked)."""
     alerts: list[Alert] = _ru_api_ok(now, cfg, rt)
     threshold = cfg.get("ru_threshold") or "most"
     udp_failed = ru_hard_fail(results, threshold) if results else False
-    tcp_failed = tcp_blocked(tcp, threshold) if tcp else False
-    failed = udp_failed or tcp_failed
-    rt.last_ru_results = {
-        k: (v if isinstance(v, (dict, list, str, int, type(None))) else str(v))
-        for k, v in (results or {}).items()
-    }
+    ip_failed = ru_ip_blocked(tcp, ping, threshold) if (tcp or ping) else False
+    failed = udp_failed or ip_failed
+    _store_results(rt.last_ru_results, results or {})
     if tcp is not None:
-        rt.last_tcp_results = {
-            k: (v if isinstance(v, (dict, list, str, int, type(None))) else str(v))
-            for k, v in tcp.items()
-        }
+        _store_results(rt.last_tcp_results, tcp)
+    if ping is not None:
+        _store_results(rt.last_ping_results, ping)
     rt.last_ru_ts = now
     if failed:
         if rt.ru_fail_streak == 0:
             rt.ru_since = now
         rt.ru_fail_streak += 1
+    elif (tcp or ping) and ru_ip_inconclusive(tcp, ping) and not udp_failed:
+        # неполный замер: серию не рвём и не наращиваем
+        return alerts
     else:
         if rt.ru_alarm:
             down = int(now - (rt.ru_since or now))
@@ -621,10 +732,10 @@ def tick_ru(now: float, cfg: dict, rt: Runtime, results: dict, host: str,
     need = max(1, int(cfg.get("ru_consecutive") or 2))
     if rt.ru_fail_streak >= need and not rt.ru_alarm:
         rt.ru_alarm = True
-        rt.ru_cause = "tcp" if tcp_failed and not udp_failed else "udp"
+        rt.ru_cause = "tcp" if ip_failed and not udp_failed else "udp"
         alerts.append(Alert(
             key="ru", kind="fail",
-            text=(format_tcp_fail(tcp, cfg, host) if rt.ru_cause == "tcp"
+            text=(format_tcp_fail(tcp or {}, cfg, host, ping) if rt.ru_cause == "tcp"
                   else format_ru_fail(results, cfg, host)),
         ))
     return alerts
@@ -644,7 +755,8 @@ def run_ru_check(host: str, port: int, nodes: list[str],
     import time as _time
     sleeper = sleeper or _time.sleep
     now = now or _time.time
-    started = start_check(kind, "%s:%d" % (host, port), nodes, http_get)
+    target = host if kind == "ping" or not port else "%s:%d" % (host, port)
+    started = start_check(kind, target, nodes, http_get)
     if not isinstance(started, dict):
         raise RuntimeError("check-%s: пустой ответ API" % kind)
     if started.get("error") and not started.get("request_id"):
