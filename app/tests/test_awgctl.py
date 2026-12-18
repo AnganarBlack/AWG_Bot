@@ -153,7 +153,7 @@ class TestBuildConf(ReadFilePatch):
         self.assertIn("PublicKey = %s" % fixtures.SRV_PUB_KEY, text)
         self.assertIn("PresharedKey = %s" % fixtures.SRV_PSK_KEY, text)
         self.assertIn("AllowedIPs = 0.0.0.0/0, ::/0", text)
-        self.assertIn("Endpoint = 192.0.2.10:49778", text)
+        self.assertIn("Endpoint = 203.0.113.55:49778", text)
         self.assertIn("PersistentKeepalive = 25", text)
 
     def test_no_server_secrets_leak(self):
@@ -190,7 +190,7 @@ class TestBuildConf(ReadFilePatch):
         text = self.build(PLAIN)
         for k in ("Jc", "S1", "H1", "I1"):
             self.assertNotIn("%s =" % k, text)
-        self.assertIn("Endpoint = 192.0.2.10:49849", text)
+        self.assertIn("Endpoint = 203.0.113.55:49849", text)
 
     def test_param_order(self):
         """Порядок Jc..I5 фиксирован — так же выглядит экспорт самой Amnezia."""
@@ -215,7 +215,7 @@ class TestBuildConf(ReadFilePatch):
             obfuscated=True, vpn_container="amnezia-awg2", vpn_proto="awg",
             title="AmneziaWG 3.1 · порт 11111")
         text = self.build(stale)
-        self.assertIn("Endpoint = 192.0.2.10:49778", text)
+        self.assertIn("Endpoint = 203.0.113.55:49778", text)
         self.assertNotIn(":11111", text)
         self.assertEqual(awgctl.listen_port(stale), 49778)
         self.assertEqual(awgctl.tunnel_title(stale), "AmneziaWG 3.1 · порт 49778")
@@ -262,7 +262,7 @@ class TestBuildConf(ReadFilePatch):
             fixtures.SRV_PUB_KEY, fixtures.SRV_PSK_KEY)
         self.assertIn("I1 = <b 0xc3>", text)
         self.assertIn("ContentPaddingAddition = 32", text)
-        self.assertIn("Endpoint = 192.0.2.10:46102", text)
+        self.assertIn("Endpoint = 203.0.113.55:46102", text)
         for k in ("I2", "I3", "I4", "I5"):
             self.assertNotIn("%s =" % k, text)
         kept = awgctl.build_conf(
@@ -286,7 +286,7 @@ class TestVpnLink(ReadFilePatch):
         t = tkey if isinstance(tkey, awgctl.Tunnel) else TUNNELS[tkey]
         return awgctl.build_vpn_link(
             t, fixtures.CLIENT_PRIV, fixtures.CLIENT_PUB, "10.8.1.77",
-            fixtures.SRV_PUB_KEY, fixtures.SRV_PSK_KEY, "VPN NL")
+            fixtures.SRV_PUB_KEY, fixtures.SRV_PSK_KEY, "Anganar NL")
 
     def test_qcompress_matches_qt(self):
         raw = "проверка".encode("utf-8") * 10
@@ -304,10 +304,10 @@ class TestVpnLink(ReadFilePatch):
 
     def test_roundtrip_through_decode_vpn(self):
         obj = self.dv.decode(self.link())
-        self.assertEqual(obj["hostName"], "192.0.2.10")
+        self.assertEqual(obj["hostName"], "203.0.113.55")
         self.assertEqual(obj["dns1"], "1.1.1.1")
         self.assertEqual(obj["dns2"], "1.0.0.1")
-        self.assertEqual(obj["description"], "VPN NL")
+        self.assertEqual(obj["description"], "Anganar NL")
         self.assertEqual(obj["defaultContainer"], "amnezia-awg2")
         self.assertEqual(obj["containers"][0]["container"], "amnezia-awg2")
 
@@ -334,7 +334,7 @@ class TestVpnLink(ReadFilePatch):
         self.assertEqual(lc["mtu"], "1280")
         self.assertEqual(lc["persistent_keep_alive"], "25")
         self.assertEqual(lc["allowed_ips"], ["0.0.0.0/0", "::/0"])
-        self.assertEqual(lc["hostName"], "192.0.2.10")
+        self.assertEqual(lc["hostName"], "203.0.113.55")
 
     def test_embedded_conf_has_dns_placeholder(self):
         """DNS в last_config.config приложение подставляет само из dns1/dns2."""
@@ -388,7 +388,7 @@ class TestVpnLink(ReadFilePatch):
         self.assertIn("I1 = <b 0xc3><b 0x00000001>", lc["config"])
         self.assertIn("I2 = ", lc["config"])
         self.assertIn("ContentPaddingAddition = 32", lc["config"])
-        self.assertIn("Endpoint = 192.0.2.10:46102", lc["config"])
+        self.assertIn("Endpoint = 203.0.113.55:46102", lc["config"])
 
     def test_protocol_version_stays_2_without_awg3_markers(self):
         """Как у AWG 2.0: Jc/H/S есть, маркеров 3.1 нет — в vpn:// остаётся \"2\"."""
@@ -928,16 +928,19 @@ class TestTunnelsDeclared(unittest.TestCase):
     """Боевое описание туннелей — единственный источник правды для бота и генераторов."""
 
     def test_two_servers(self):
-        """С 07.12.2026 серверов два: Финляндия (локально) и Рига (по SSH)."""
-        self.assertEqual(set(fixtures.PROD_TUNNELS), {"awg2", "riga"})
-        self.assertEqual(fixtures.PROD_HOST_NAME, "203.0.113.10")
+        """Встроенный список — только свой локальный сервер; адрес в код не зашит
+        (AWGBOT_HOST или определяется сам). Остальные серверы — в servers.json."""
+        self.assertEqual(set(awgctl.BUILTIN_TUNNELS), {"awg2"})
+        self.assertFalse(awgctl.is_remote(awgctl.BUILTIN_TUNNELS["awg2"]))
+        self.assertEqual(awgctl.BUILTIN_TUNNELS["awg2"].host, "")
+        self.assertEqual(set(fixtures.PROD_TUNNELS), {"awg2", "riga"})   # набор для тестов
 
     def test_riga(self):
         t = fixtures.PROD_TUNNELS["riga"]
         self.assertEqual((t.container, t.iface, t.tool, t.port), ("amnezia-awg2", "awg0", "awg", 36747))
-        self.assertEqual((t.server, t.host, t.ssh), ("Рига", "198.51.100.20", "root@198.51.100.20"))
+        self.assertEqual((t.server, t.host, t.ssh), ("Рига", "198.51.100.17", "root@198.51.100.17"))
         self.assertTrue(awgctl.is_remote(t))
-        self.assertEqual(awgctl.host_of(t), "198.51.100.20")
+        self.assertEqual(awgctl.host_of(t), "198.51.100.17")
         self.assertEqual(awgctl.moved_at_of(t), 0)
         self.assertTrue(t.accepts_new)
 

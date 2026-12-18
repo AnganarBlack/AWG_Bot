@@ -19,6 +19,7 @@ from awgctl import AwgError
 
 REPO_WRAPPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "remote", "awgbot-remote")
 PASSWORD = "S3cr3t-Пароль-не-светить"
+SELF = fixtures.PROD_HOST_NAME
 PUB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK54/4yrAOGjchsEfbOJsnfbzXCz51H+3/hU3qi2YOzX awgbot@hell-to-riga"
 HOSTKEY = "AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 
@@ -68,22 +69,10 @@ class Base(unittest.TestCase):
         with open(awgctl.SSH_KEY + ".pub", "w") as f:
             f.write(PUB + "\n")
         with open(awgctl.SSH_KNOWN_HOSTS, "w") as f:
-            f.write("198.51.100.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRIGA\n")
+            f.write("198.51.100.17 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRIGA\n")
         os.environ["AWGBOT_WRAPPER"] = REPO_WRAPPER
         awgctl.TUNNELS.clear()
         awgctl.TUNNELS.update(fixtures.PROD_TUNNELS)
-        self.saved_prod = {
-            "HOST_NAME": awgctl.HOST_NAME,
-            "MAIN_IP": awgctl.MAIN_IP,
-            "BUILTIN_TUNNELS": awgctl.BUILTIN_TUNNELS,
-            "servers.MAIN_IP": servers.MAIN_IP,
-            "servers.DEFAULTS": servers.DEFAULTS,
-        }
-        awgctl.HOST_NAME = fixtures.PROD_HOST_NAME
-        awgctl.MAIN_IP = fixtures.PROD_HOST_NAME
-        awgctl.BUILTIN_TUNNELS = dict(fixtures.PROD_TUNNELS)
-        servers.MAIN_IP = fixtures.PROD_HOST_NAME
-        servers.DEFAULTS = awgctl.BUILTIN_TUNNELS
         self.rexec_calls = []
         def rexec(t, op, stdin=None, check=True):
             self.rexec_calls.append((t, op))
@@ -98,12 +87,6 @@ class Base(unittest.TestCase):
     def tearDown(self):
         for k, v in self.saved.items():
             setattr(awgctl, k, v)
-        if getattr(self, "saved_prod", None):
-            awgctl.HOST_NAME = self.saved_prod["HOST_NAME"]
-            awgctl.MAIN_IP = self.saved_prod["MAIN_IP"]
-            awgctl.BUILTIN_TUNNELS = self.saved_prod["BUILTIN_TUNNELS"]
-            servers.MAIN_IP = self.saved_prod["servers.MAIN_IP"]
-            servers.DEFAULTS = self.saved_prod["servers.DEFAULTS"]
         awgctl.TUNNELS.clear()
         awgctl.TUNNELS.update(self.tunnels)
         os.environ.pop("AWGBOT_WRAPPER", None)
@@ -126,7 +109,7 @@ class TestMigration(Base):
         self.assertEqual([s["key"] for s in raw["servers"]], ["awg2", "riga"])
         riga = awgctl.TUNNELS["riga"]
         self.assertEqual(riga.known_hosts, "known_hosts.riga")
-        self.assertIn("198.51.100.20", open(os.path.join(awgctl.SSH_DIR, "known_hosts.riga")).read())
+        self.assertIn("198.51.100.17", open(os.path.join(awgctl.SSH_DIR, "known_hosts.riga")).read())
         self.assertEqual(oct(os.stat(servers.servers_path()).st_mode & 0o777), "0o600")
         # ssh бота смотрит в свой known_hosts сервера
         argv = awgctl._ssh_argv(riga)
@@ -163,6 +146,16 @@ class TestMigration(Base):
 
 
 class TestAdd(Base):
+    def setUp(self):
+        super().setUp()
+        # свой адрес бота известен (без сети) — он идёт в from= ключа
+        self.saved_self = (servers.SELF_IP, servers.MAIN_IP)
+        servers.SELF_IP = servers.MAIN_IP = SELF
+
+    def tearDown(self):
+        servers.SELF_IP, servers.MAIN_IP = self.saved_self
+        super().tearDown()
+
     def add(self, **kw):
         conn_kw = kw.pop("conn_kw", {})
         return servers.add_server("203.0.113.7", PASSWORD, "Амстердам", "🇳🇱",
@@ -180,7 +173,7 @@ class TestAdd(Base):
         conn = FakeConn.instances[0]
         self.assertTrue(conn.closed)
         cmds = "\n".join(c for c, _ in conn.cmds)
-        self.assertIn('restrict,from="203.0.113.10",command="/usr/local/bin/awgbot-remote" ' + PUB, cmds)
+        self.assertIn('restrict,from="%s",command="/usr/local/bin/awgbot-remote" ' % SELF + PUB, cmds)
         self.assertIn("authorized_keys.bak-awgbot-", cmds)
         wrapper = [stdin for c, stdin in conn.cmds if stdin]
         self.assertEqual(wrapper, [open(REPO_WRAPPER).read()])
@@ -200,7 +193,7 @@ class TestAdd(Base):
 
     def test_idempotent_when_key_present(self):
         servers.init_servers()
-        res = servers.add_server("198.51.100.20", PASSWORD, "Рига", "🇱🇻", update=True,
+        res = servers.add_server("198.51.100.17", PASSWORD, "Рига", "🇱🇻", update=True,
                                  connect=lambda *a: FakeConn(*a, present=True))
         self.assertFalse(res["key_added"])
         self.assertEqual(res["tunnel"].key, "riga")       # ключ туннеля прежний
@@ -211,9 +204,9 @@ class TestAdd(Base):
     def test_duplicate_rejected(self):
         servers.init_servers()
         with self.assertRaises(AwgError):
-            servers.add_server("198.51.100.20", PASSWORD, "Рига", connect=lambda *a: FakeConn(*a))
+            servers.add_server("198.51.100.17", PASSWORD, "Рига", connect=lambda *a: FakeConn(*a))
         with self.assertRaises(AwgError):
-            servers.add_server("203.0.113.10", PASSWORD, "x", connect=lambda *a: FakeConn(*a))
+            servers.add_server(SELF, PASSWORD, "x", connect=lambda *a: FakeConn(*a))
 
     def test_failure_rolls_back(self):
         servers.init_servers()
@@ -300,7 +293,7 @@ class TestWrapperRevoke(unittest.TestCase):
         with open(path, "w") as f:
             f.write("ssh-ed25519 AAAAother admin\n"
                     "ssh-ed25519 %s unrestricted-same-key\n" % b64 +
-                    'restrict,from="203.0.113.10",command="/usr/local/bin/awgbot-remote" %s\n' % PUB)
+                    'restrict,from="198.51.100.235",command="/usr/local/bin/awgbot-remote" %s\n' % PUB)
         os.chmod(path, 0o600)
         self.assertEqual(w.revoke(b64, path), 1)
         left = open(path).read()

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Telegram-бот выдачи и управления конфигами AmneziaWG.
+"""Telegram-бот выдачи VPN-конфигов на сервере anganar.
 
-Безопасный режим: бот меняет только пиров контейнеров Amnezia, каждая правка
+Безопасный режим: бот меняет только пиров двух контейнеров Amnezia, каждая правка
 идёт под блокировкой, с бэкапом и последующей сверкой. Любая удалённая операция
-требует подтверждения кнопкой. Подробности — в README.md.
+требует подтверждения кнопкой. Подробности — в CLAUDE.md проекта.
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from telebot import types
 
 import awgctl
 import amnezia_qr
+import geoip
 import monitor
 from awgctl import TUNNELS, AwgError
 import servers
@@ -298,7 +299,7 @@ def show_menu(chat_id, message_id=None, text=None):
             servers.append(("%s — " % esc(label) if label else "") +
                            "<code>%s</code>" % awgctl.host_of(t))
         text = (
-            "🔐 <b>Конфиги VPN</b>\n" + "\n".join(servers) + "\n\n"
+            "🔐 <b>Конфиги VPN — серверы Anganar</b>\n" + "\n".join(servers) + "\n\n"
             "Бот правит только пиров туннелей Amnezia. Каждая правка — под бэкап "
             "и со сверкой; удаление только вручную и с подтверждением."
         )
@@ -409,7 +410,7 @@ def cmd_grant(m):
         save_state()
         awgctl.audit("GRANT %s by %s" % (uid, m.from_user.id))
         try:
-            bot.send_message(uid, "Тебе выдали доступ к боту конфигов VPN.",
+            bot.send_message(uid, "Тебе выдали доступ к боту конфигов Anganar.",
                              reply_markup=main_menu(uid))
         except Exception:
             pass
@@ -513,7 +514,6 @@ def render_peer(chat_id, message_id, tkey: str, short: str):
     else:
         txt += "\n⚠️ Создан <b>не ботом</b> — выдан кем-то раньше.\n"
     txt += expiry_line(rec)
-
     if c.get("disabled"):
         off_at = c.get("disabled_at")
         why = " по истечении срока" if c.get("disabled_reason") == "term" else ""
@@ -732,7 +732,7 @@ def client_link(tkey: str, rec: dict) -> str:
     t = TUNNELS[tkey]
     return awgctl.build_vpn_link(
         t, rec["priv"], rec.get("pub") or "", rec["ip"], rec["server_pub"], rec["psk"],
-        description=t.vpn_desc or ("VPN %s" % ("AWG" if t.obfuscated else "WG")),
+        description=t.vpn_desc or ("Anganar %s" % ("NL" if t.obfuscated else "WG")),
     )
 
 
@@ -1435,7 +1435,7 @@ def route(c, chat_id, mid, data):
 
     # ---------------- серверы (только владелец) ----------------
     elif head in ("srv", "srv_add", "srv_rm", "srv_rm1", "srv_rm2", "srv_rm3", "srv_rm4",
-                  "srv_upd", "srv_cancel"):
+                  "srv_upd", "srv_cancel", "srv_geoname", "srv_flag", "srv_inst"):
         if not is_owner(c.from_user.id):
             bot.answer_callback_query(c.id, "Только владелец бота")
             return
@@ -1621,7 +1621,8 @@ def render_servers(chat_id, mid, note: str = "") -> None:
                      "по умолчанию станет следующий в списке.")
     lines.append("\nНовый сервер добавляется по паролю root один раз: бот ставит туда "
                  "свою обёртку и ключ и дальше ходит только по ключу. Нужен "
-                 "AmneziaWG-контейнер <code>amnezia-awg2</code>, поднятый приложением AmneziaVPN.")
+                 "AmneziaWG-контейнер <code>amnezia-awg2</code>; если его на сервере нет, бот "
+                 "предложит поставить AmneziaWG сам. Страну и флаг бот подскажет по IP.")
     if note:
         lines.append("\n" + note)
     kb = types.InlineKeyboardMarkup(row_width=2)
@@ -1633,10 +1634,177 @@ def render_servers(chat_id, mid, note: str = "") -> None:
     safe_edit(chat_id, mid, "\n".join(lines), kb)
 
 
-def _srv_prompt(chat_id, mid, text: str) -> None:
+def _srv_prompt(chat_id, mid, text: str, rows=None) -> None:
+    """Шаг диалога «➕ Добавить сервер» — правкой того же сообщения. rows — ряды
+    кнопок-подсказок над «✖️ Отмена»; ввод текстом работает как раньше."""
     kb = types.InlineKeyboardMarkup()
+    for row in rows or []:
+        kb.row(*row)
     kb.add(types.InlineKeyboardButton("✖️ Отмена", callback_data="srv_cancel"))
     safe_edit(chat_id, mid, text + "\n\nОтменить — /cancel", kb)
+
+
+def _srv_steps(p: dict) -> int:
+    return 3 if p.get("local") else 4
+
+
+def _ask_name(chat_id, mid, p: dict) -> None:
+    geo = p.get("geo")
+    rows = []
+    hint = ""
+    if geo:
+        hint = "📍 По IP это <b>%s %s</b>.\n\n" % (geo["flag"], esc(geo["country"]))
+        rows.append([types.InlineKeyboardButton("📍 %s" % geo["country"], callback_data="srv_geoname")])
+    _srv_prompt(chat_id, mid, "➕ <b>Новый сервер</b> <code>%s</code> · шаг 2 из %d\n\n"
+                "%s%sКак его называть в боте? Например <code>Амстердам</code>%s."
+                % (p["host"], _srv_steps(p),
+                   "Это сам сервер бота: SSH и пароль не нужны, возьму контейнер "
+                   "по docker.\n\n" if p.get("local") else "", hint,
+                   " — или кнопка ниже" if geo else ""), rows)
+
+
+def _ask_flag(chat_id, mid, p: dict, manual: bool = False) -> None:
+    geo = p.get("geo")
+    rows = []
+    if geo and not manual:
+        rows.append([types.InlineKeyboardButton("%s %s (по IP)" % (geo["flag"], geo["country"]),
+                                                callback_data="srv_flag:geo")])
+    if not manual:
+        rows.append([types.InlineKeyboardButton("✏️ Другой флаг", callback_data="srv_flag:other"),
+                     types.InlineKeyboardButton("Без флага", callback_data="srv_flag:none")])
+    else:
+        rows.append([types.InlineKeyboardButton("Без флага", callback_data="srv_flag:none")])
+    if manual:
+        text = ("➕ <b>%s</b> · шаг 3 из %d\n\nПришли <b>флаг</b> эмодзи сообщением, например 🇩🇪, "
+                "или «-», если без флага." % (esc(p["name"]), _srv_steps(p)))
+    else:
+        text = ("➕ <b>%s</b> · шаг 3 из %d\n\n%sВыбери <b>флаг</b> кнопкой или пришли эмодзи, "
+                "например 🇳🇱, или «-», если без флага." % (
+                    esc(p["name"]), _srv_steps(p),
+                    ("📍 По IP сервер в стране <b>%s %s</b>.\n" % (geo["flag"], esc(geo["country"])))
+                    if geo else ""))
+    _srv_prompt(chat_id, mid, text, rows)
+
+
+def _flag_chosen(uid, chat_id, mid, p: dict, flag: str) -> None:
+    """Флаг выбран (кнопкой или текстом): локальный сервер — сразу добавить,
+    удалённый — спросить пароль."""
+    if p.get("local"):
+        add_local_server(uid, chat_id, mid, p["name"], flag)
+        return
+    p.update(what="srv_pass", flag=flag)
+    PENDING[uid] = p
+    _srv_prompt(chat_id, mid, "➕ <b>%s %s</b> · шаг 4 из 4\n\nПришли <b>пароль</b> "
+                "пользователя сервера (обычно root).\n\n🔒 Сообщение с паролем я сразу "
+                "удалю. Пароль нужен один раз — поставить ключ бота; он не сохраняется "
+                "ни в файлах, ни в журнале." % (esc(p["flag"]), esc(p["name"])))
+
+
+SRV_INSTALL_TTL = 300           # сколько пароль ждёт «✅ Установить» в памяти
+
+
+def _forget_install(uid: int, tok: str | None = None) -> dict | None:
+    """Снять ожидание установки и стереть пароль из памяти. tok — только своё."""
+    p = PENDING.get(uid)
+    if not p or p.get("what") != "srv_install" or (tok is not None and p.get("tok") != tok):
+        return None
+    PENDING.pop(uid, None)
+    p.pop("password", None)
+    return p
+
+
+def _install_expired(uid: int, tok: str, chat_id, mid) -> None:
+    if _forget_install(uid, tok) is not None:
+        render_servers(chat_id, mid, note="⌛ Подтверждение установки истекло — пароль забыт. "
+                                          "Начни добавление заново.")
+
+
+def ask_install(uid, chat_id, mid, e, target: str, name: str, flag: str, password: str, arch) -> None:
+    """На сервере нет AmneziaWG: спросить, ставить ли. Пароль живёт только в
+    PENDING (память процесса) до SRV_INSTALL_TTL, «Отмена», ошибки или конца."""
+    tok = secrets.token_hex(4)
+    PENDING[uid] = {"what": "srv_install", "mid": mid, "at": time.time(), "tok": tok,
+                    "target": target, "name": name, "flag": flag, "fp": e.fingerprint,
+                    "arch_key": (arch[1]["key"] if arch else None), "password": password,
+                    "missing": list(e.missing)}
+    tm = threading.Timer(SRV_INSTALL_TTL, _install_expired, args=(uid, tok, chat_id, mid))
+    tm.daemon = True
+    tm.start()
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("✅ Установить AmneziaWG 2.0", callback_data="srv_inst:%s" % tok))
+    kb.add(types.InlineKeyboardButton("❌ Отмена", callback_data="srv_cancel"))
+    if servers.CONTAINER in e.missing:
+        head = ("На сервере <code>%s</code> не найден контейнер <code>%s</code>. "
+                "Установить AmneziaWG 2.0 автоматически?" % (esc(e.host), servers.CONTAINER))
+    else:
+        head = ("На сервере <code>%s</code> нет %s — нужно боту. Поставить?"
+                % (esc(e.host), esc(", ".join(e.missing))))
+    extra = [x for x in e.missing if x != servers.CONTAINER]
+    safe_edit(chat_id, mid,
+              "⚙️ <b>%s %s</b>\n\n%s\n\n"
+              "Что сделаю: %sсоберу контейнер <code>%s</code> из официального Dockerfile "
+              "AmneziaVPN, сгенерирую свежие ключи и параметры маскировки, открою случайный "
+              "UDP-порт 30000–55000, затем поставлю обёртку и ключ бота. Займёт 2–5 минут.\n\n"
+              "🔒 Пароль держу только в памяти, не дольше %d минут; «Отмена» — забываю сразу."
+              % (esc(flag), esc(name), head,
+                 ("поставлю %s, " % esc(", ".join(extra))) if extra else "",
+                 servers.CONTAINER, SRV_INSTALL_TTL // 60), kb)
+
+
+def run_add_server(uid, chat_id, mid, target: str, password: str, name: str, flag: str,
+                   upd: bool = False, arch_key: str | None = None, install: bool = False,
+                   expect_fp: str = "") -> None:
+    """Подключить сервер с прогрессом в том же сообщении. NeedInstall → вопрос
+    об установке. Ошибка — сообщение с «🔁 Заново» (на сервере всё откачено)."""
+    arch = None if upd else servers.find_archive(servers.parse_target(target)[1])
+    title = "Ставлю AmneziaWG на" if install else "Добавляю сервер"
+
+    def progress(msg):
+        safe_edit(chat_id, mid, "⏳ <b>%s %s</b>\n\n%s" % (title, esc(name), esc(msg)),
+                  types.InlineKeyboardMarkup())
+    try:
+        try:
+            res = servers.add_server(target, password, name, flag, progress=progress,
+                                     key=(arch[1]["key"] if arch else arch_key), update=upd,
+                                     install=install, expect_fp=expect_fp)
+        except servers.NeedInstall as e:
+            if install:
+                raise AwgError(str(e))
+            ask_install(uid, chat_id, mid, e, target, name, flag, password, arch)
+            return
+        finally:
+            password = None
+    except AwgError as e:
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.row(types.InlineKeyboardButton("🔁 Заново", callback_data="srv_add"),
+               types.InlineKeyboardButton("🖥 Серверы", callback_data="srv"))
+        safe_edit(chat_id, mid, "❌ <b>Сервер не добавлен</b>\n%s\n\nВсё, что успел поставить "
+                  "на сервер, откатил." % e, kb)
+        return
+    if upd:
+        render_servers(chat_id, mid, note="✅ Обёртка на сервере %s обновлена. Теперь «➖ Удалить сервер» → "
+                       "сервер → «🧨 Удалить вместе с Amnezia»." % esc(awgctl.server_label(res["tunnel"])))
+        return
+    restored = servers.restore_state(STATE, *arch) if arch else 0
+    if restored:
+        save_state()
+    t = res["tunnel"]
+    inst = res.get("installed") or {}
+    inst_note = ""
+    if inst.get("created"):
+        inst_note = "\n🆕 AmneziaWG установлен ботом (контейнер %s, UDP-порт %d)." % (
+            servers.CONTAINER, inst.get("port") or res["port"])
+    elif inst:
+        inst_note = "\n🆕 Доставил: %s." % ", ".join(
+            x for x, k in (("docker", "docker_installed"), ("python3", "python_installed")) if inst.get(k))
+    render_servers(chat_id, mid, note=(
+        "✅ <b>Сервер %s добавлен</b>\nКлюч сервера (закреплён): <code>%s %s</code>\n"
+        "AmneziaWG: порт %d, пиров %d. Ключ бота: %s.%s%s\n\nСоздавать конфиги на нём — «➕ Создать конфиг»." % (
+            esc(awgctl.server_label(t)), esc(res["key_type"]), esc(res["fingerprint"]),
+            res["port"], res["peers"], "дописан" if res["key_added"] else "уже был",
+            ("\nВернул записи бота о %d конф." % restored) if restored else "", inst_note)))
+    notify_admins("➕ Добавлен сервер %s" % esc(awgctl.server_label(t)), except_uid=uid)
+
 
 
 def route_servers(c, chat_id, mid, head, parts) -> None:
@@ -1645,9 +1813,51 @@ def route_servers(c, chat_id, mid, head, parts) -> None:
     if head == "srv":
         render_servers(chat_id, mid)
     elif head == "srv_cancel":
-        PENDING.pop(uid, None)
+        p = PENDING.pop(uid, None)
+        if p:
+            p.pop("password", None)
         render_servers(chat_id, mid, note="Добавление отменено.")
+    elif head in ("srv_geoname", "srv_flag"):
+        p = PENDING.get(uid)
+        want = "srv_name" if head == "srv_geoname" else "srv_flag"
+        if not p or p.get("what") != want or time.time() - p.get("at", 0) > SRV_DIALOG_TTL:
+            PENDING.pop(uid, None)
+            render_servers(chat_id, mid, note="⌛ Диалог добавления устарел — начни заново.")
+            return
+        if head == "srv_geoname":
+            p.update(what="srv_flag", name=(p.get("geo") or {}).get("country", "")[:32] or p["host"])
+            _ask_flag(chat_id, mid, p)
+            return
+        choice = parts[1] if len(parts) > 1 else ""
+        if choice == "other":
+            _ask_flag(chat_id, mid, p, manual=True)
+        elif choice == "geo" and p.get("geo"):
+            PENDING.pop(uid, None)
+            _flag_chosen(uid, chat_id, mid, p, p["geo"]["flag"])
+        elif choice == "none":
+            PENDING.pop(uid, None)
+            _flag_chosen(uid, chat_id, mid, p, "")
+    elif head == "srv_inst":
+        tok = parts[1] if len(parts) > 1 else ""
+        p = _forget_install(uid, tok)
+        if p is None:
+            render_servers(chat_id, mid, note="⌛ Подтверждение устарело — начни добавление заново.")
+            return
+        password = None
+        try:
+            if time.time() - p.get("at", 0) > SRV_INSTALL_TTL:
+                render_servers(chat_id, mid, note="⌛ Подтверждение установки истекло — пароль забыт.")
+                return
+            password = p["password"] if "password" in p else None
+            run_add_server(uid, chat_id, mid, p["target"], password, p["name"], p["flag"],
+                           arch_key=p.get("arch_key"), install=True, expect_fp=p.get("fp", ""))
+        finally:
+            password = None
+            p.clear()
     elif head == "srv_add":
+        old = PENDING.pop(uid, None)
+        if old:
+            old.pop("password", None)
         PENDING[uid] = {"what": "srv_host", "mid": mid, "at": time.time()}
         _srv_prompt(chat_id, mid,
                     "➕ <b>Новый сервер</b> · шаг 1 из 4\n\nПришли <b>IP-адрес</b> сервера.\n"
@@ -1878,6 +2088,17 @@ def server_dialog(m, p: dict) -> None:
     uid, chat_id, mid = m.from_user.id, m.chat.id, p.get("mid")
     what = p["what"]
     text = m.text or ""
+    if what == "srv_install":
+        # ждали кнопку, а пришёл текст (может, снова пароль) — удаляем и забываем всё
+        p.pop("password", None)
+        p.clear()
+        try:
+            bot.delete_message(chat_id, m.message_id)
+        except Exception:
+            pass
+        m.text = None
+        render_servers(chat_id, mid, note="Установка отменена — пароль забыт.")
+        return
     if what == "srv_pass":
         try:
             bot.delete_message(chat_id, m.message_id)
@@ -1891,70 +2112,42 @@ def server_dialog(m, p: dict) -> None:
     try:
         if what == "srv_host":
             user, host, port = servers.parse_target(text)
+            servers.refresh_self_ip()        # свой адрес мог смениться — проверить заново
             local = servers.is_self(host)
             if (local and servers.local_server()) or servers.find_by_host(host):
                 raise AwgError("Сервер <code>%s</code> уже в боте" % host)
-            p.update(what="srv_name", target=text.strip(), host=host, local=local)
+            geo = None
+            if not local:
+                try:
+                    geo = geoip.lookup(host)
+                except Exception:
+                    geo = None
+            p.update(what="srv_name", target=text.strip(), host=host, local=local, geo=geo)
             PENDING[uid] = p
-            _srv_prompt(chat_id, mid, "➕ <b>Новый сервер</b> <code>%s</code> · шаг 2 из %d\n\n"
-                        "%sКак его называть в боте? Например <code>Амстердам</code>."
-                        % (host, 3 if local else 4,
-                           "Это сам сервер бота: SSH и пароль не нужны, возьму контейнер "
-                           "по docker.\n\n" if local else ""))
+            _ask_name(chat_id, mid, p)
         elif what == "srv_name":
             name = text.strip()[:32]
             if not name or "<" in name or ">" in name:
                 raise AwgError("Нужно короткое название без угловых скобок")
             p.update(what="srv_flag", name=name)
             PENDING[uid] = p
-            _srv_prompt(chat_id, mid, "➕ <b>%s</b> · шаг 3 из %d\n\nПришли <b>флаг</b> эмодзи, "
-                        "например 🇳🇱, или «-», если без флага." % (esc(name), 3 if p.get("local") else 4))
+            _ask_flag(chat_id, mid, p)
         elif what == "srv_flag":
             flag = text.strip()
             flag = "" if flag in ("-", "—") else flag
             if len(flag) > 8 or " " in flag or "<" in flag:
                 raise AwgError("Флаг — один эмодзи или «-»")
-            if p.get("local"):
-                add_local_server(uid, chat_id, mid, p["name"], flag)
-                return
-            p.update(what="srv_pass", flag=flag)
-            PENDING[uid] = p
-            _srv_prompt(chat_id, mid, "➕ <b>%s %s</b> · шаг 4 из 4\n\nПришли <b>пароль</b> "
-                        "пользователя сервера (обычно root).\n\n🔒 Сообщение с паролем я сразу "
-                        "удалю. Пароль нужен один раз — поставить ключ бота; он не сохраняется "
-                        "ни в файлах, ни в журнале." % (esc(p["flag"]), esc(p["name"])))
+            _flag_chosen(uid, chat_id, mid, p, flag)
         elif what == "srv_pass":
             password, text = text, None
             target, name, flag, upd = p["target"], p["name"], p["flag"], bool(p.get("update"))
             p.clear()
             if not password:
                 raise AwgError("Пустой пароль")
-            arch = None if upd else servers.find_archive(servers.parse_target(target)[1])
-
-            def progress(msg):
-                safe_edit(chat_id, mid, "⏳ <b>Добавляю сервер %s</b>\n\n%s" % (esc(name), esc(msg)),
-                          types.InlineKeyboardMarkup())
             try:
-                res = servers.add_server(target, password, name, flag, progress=progress,
-                                         key=(arch[1]["key"] if arch else None), update=upd)
+                run_add_server(uid, chat_id, mid, target, password, name, flag, upd=upd)
             finally:
                 password = None
-            if upd:
-                render_servers(chat_id, mid, note="✅ Обёртка на сервере %s обновлена. Теперь «➖ Удалить сервер» → "
-                               "сервер → «🧨 Удалить вместе с Amnezia»." % esc(awgctl.server_label(res["tunnel"])))
-                return
-            restored = servers.restore_state(STATE, *arch) if arch else 0
-            if restored:
-                save_state()
-            t = res["tunnel"]
-            render_servers(chat_id, mid, note=(
-                "✅ <b>Сервер %s добавлен</b>\nКлюч сервера (закреплён): <code>%s %s</code>\n"
-                "AmneziaWG: порт %d, пиров %d. Ключ бота: %s.%s\n\nСоздавать конфиги на нём — "
-                "«➕ Создать конфиг»." % (
-                    esc(awgctl.server_label(t)), esc(res["key_type"]), esc(res["fingerprint"]),
-                    res["port"], res["peers"], "дописан" if res["key_added"] else "уже был",
-                    ("\nВернул записи бота о %d конф." % restored) if restored else "")))
-            notify_admins("➕ Добавлен сервер %s" % esc(awgctl.server_label(t)), except_uid=uid)
     except AwgError as e:
         if what == "srv_pass":
             kb = types.InlineKeyboardMarkup(row_width=2)
@@ -2164,7 +2357,8 @@ def render_monitor(chat_id, mid, note: str = "") -> None:
     thr = "все ноды" if cfg["ru_threshold"] == "all" else "большинство нод"
     local_state = {"ok": "✅ в порядке", "missing": "❌ контейнера нет",
                    "stopped": "❌ не запущен", "iface_down": "❌ интерфейс лежит",
-                   "bad_port": "⚠️ другой порт"}.get(rt.local_health, rt.local_health)
+                   "bad_port": "⚠️ другой порт", "unreachable": "❌ сервер недоступен",
+                   "check_failed": "⚠️ проверка не отработала"}.get(rt.local_health, rt.local_health)
     ru_state = "❌ отказ из РФ" if rt.ru_alarm else "✅ без жёстких отказов"
     cfg = monitor_cfg_for(keys[0], cfg)        # порт — именно этого сервера, не общий 46102
     host_port = "%s:%s" % (awgctl.host_of(TUNNELS[keys[0]]), cfg["expected_port"])
@@ -2177,7 +2371,8 @@ def render_monitor(chat_id, mid, note: str = "") -> None:
             ls = {"ok": "✅ в порядке", "missing": "❌ контейнера нет",
                   "stopped": "❌ не запущен", "iface_down": "❌ интерфейс лежит",
                   "bad_port": "⚠️ другой порт",
-                  "unreachable": "❌ сервер недоступен"}.get(r.local_health, r.local_health)
+                  "unreachable": "❌ сервер недоступен",
+                  "check_failed": "⚠️ проверка не отработала"}.get(r.local_health, r.local_health)
             lstates.append("%s — %s" % (name, ls))
             rstates.append("%s — %s" % (name, _ru_state_text(r)))
             hps.append("%s:%s" % (awgctl.host_of(t), t.port))
@@ -2401,11 +2596,62 @@ def _monitor_tunnel_once(tkey: str, base: dict, force: bool, now: float) -> str:
     return "; ".join(notes)
 
 
+PIDS_WARN_FRAC = 0.8            # предупредить, когда занято больше 80% лимита процессов
+PIDS_CHECK_SEC = 60
+_PIDS = {"last": 0.0, "warned": False}
+
+
+def pids_usage(base: str = "/sys/fs/cgroup") -> tuple[int, int] | None:
+    """(занято, лимит) процессов контейнера бота по cgroup v2; None, если лимита нет."""
+    try:
+        with open(os.path.join(base, "pids.current")) as f:
+            cur = int(f.read().strip())
+        with open(os.path.join(base, "pids.max")) as f:
+            raw = f.read().strip()
+        return (cur, int(raw)) if raw.isdigit() else None
+    except (OSError, ValueError):
+        return None
+
+
+def check_pids_once(now: float | None = None, base: str = "/sys/fs/cgroup") -> str:
+    """Один раз предупредить владельца, если процессы контейнера бота на исходе
+    (так когда-то накопились зомби от ssh и бот перестал запускать docker/ssh)."""
+    now = time.time() if now is None else now
+    if now - _PIDS["last"] < PIDS_CHECK_SEC:
+        return ""
+    _PIDS["last"] = now
+    use = pids_usage(base)
+    if not use:
+        return ""
+    cur, lim = use
+    if cur >= lim * PIDS_WARN_FRAC and not _PIDS["warned"]:
+        uid = STATE.get("owner")
+        if not uid:
+            return ""
+        _PIDS["warned"] = True
+        text = ("⚠️ <b>В контейнере бота заканчиваются процессы</b>\n"
+                "Занято %d из %d. Обычно это «зомби»-процессы; когда лимит выберется, бот "
+                "не сможет запускать docker и ssh, и проверки начнут ложно ругаться. "
+                "Поможет перезапуск бота." % (cur, lim))
+        try:
+            bot.send_message(uid, text)
+        except Exception as e:
+            log.warning("предупреждение о процессах не отправилось: %s", e)
+        return text
+    if cur < lim * 0.6:
+        _PIDS["warned"] = False
+    return ""
+
+
 def monitor_loop():
     """Короткий сон, чтобы интервалы 60 с / 15 мин соблюдались независимо
     от сторожа целостности (у того пауза 10 минут)."""
     while True:
         time.sleep(5)
+        try:
+            check_pids_once()
+        except Exception:
+            log.error("проверка процессов споткнулась: %s", traceback.format_exc())
         try:
             run_monitor_once(force=False)
         except Exception:
@@ -2499,7 +2745,7 @@ def main():
     except Exception:
         log.error("servers.json: %s — работаю со встроенным списком", traceback.format_exc())
     try:
-        servers.ensure_self_ip()
+        servers.ensure_self_ip(refresh=True)
     except Exception:
         log.error("свой адрес не определён: %s", traceback.format_exc())
     save_state()

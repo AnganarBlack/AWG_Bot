@@ -204,7 +204,7 @@ class TestTextDelivery(unittest.TestCase):
         self.assertIn("</pre>", txt)
         for line in ("[Interface]", "Address = 10.8.1.77/32", "[Peer]",
                      "PrivateKey = " + fixtures.CLIENT_PRIV,
-                     "Endpoint = 192.0.2.10:49778"):
+                     "Endpoint = 203.0.113.55:49778"):
             self.assertIn(line, txt)
         self.assertEqual(self.docs, [])
 
@@ -235,7 +235,7 @@ class TestTextDelivery(unittest.TestCase):
 
     def test_conf_text_on_second_tunnel(self):
         botmod.send_configs(1, "awg3", a_record(tunnel="awg3"), kinds=("ctext",))
-        self.assertIn("Endpoint = 192.0.2.10:49900", self.msgs[1])
+        self.assertIn("Endpoint = 203.0.113.55:49900", self.msgs[1])
         self.assertIn("RandomTrailers = on", self.msgs[1])
 
     def test_vpn_text_is_link(self):

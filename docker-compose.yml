@@ -4,8 +4,11 @@ services:
     image: awgbot
     container_name: awgbot
     restart: unless-stopped
-    # docker.sock — чтобы бот управлял пирами в контейнерах amnezia-* на этом хосте.
-    # Прав это не добавляет сверх доступа к сокету Docker.
+    # PID 1 — docker-init (tini): подбирает завершившиеся ssh-процессы ControlMaster,
+    # иначе они копились зомби до лимита процессов контейнера
+    init: true
+    # docker.sock — единственный способ дотянуться до пиров в контейнерах amnezia-*.
+    # Прав это не добавляет: до переезда бот и так работал root'ом на хосте.
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./data:/data

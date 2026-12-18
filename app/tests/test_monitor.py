@@ -31,11 +31,11 @@ class TestClassifyUdp(unittest.TestCase):
 
     def test_timeout_is_silent_not_hard_fail(self):
         # реальный ответ check-udp к молчащему сервису
-        payload = [{"address": "203.0.113.10", "timeout": 1}]
+        payload = [{"address": "198.51.100.235", "timeout": 1}]
         self.assertEqual(monitor.classify_udp_result(payload), "ok_or_silent")
 
     def test_connection_refused_is_hard_fail(self):
-        payload = [{"address": "203.0.113.10", "error": "Connection refused"}]
+        payload = [{"address": "198.51.100.235", "error": "Connection refused"}]
         self.assertEqual(monitor.classify_udp_result(payload), "hard_fail")
 
     def test_none_is_unknown(self):
@@ -164,15 +164,15 @@ class TestRuStateMachine(unittest.TestCase):
     def test_alert_only_after_two_consecutive_failures(self):
         rt = monitor.Runtime()
         c = cfg(ru_consecutive=2, ru_threshold="most")
-        a1 = monitor.tick_ru(1000, c, rt, self._fail(), "203.0.113.10")
+        a1 = monitor.tick_ru(1000, c, rt, self._fail(), "198.51.100.235")
         self.assertEqual(a1, [])
         self.assertFalse(rt.ru_alarm)
-        a2 = monitor.tick_ru(1900, c, rt, self._fail(), "203.0.113.10")
+        a2 = monitor.tick_ru(1900, c, rt, self._fail(), "198.51.100.235")
         self.assertEqual(len(a2), 1)
         self.assertEqual(a2[0].kind, "fail")
         self.assertTrue(rt.ru_alarm)
         # третий отказ — без нового письма
-        a3 = monitor.tick_ru(2800, c, rt, self._fail(), "203.0.113.10")
+        a3 = monitor.tick_ru(2800, c, rt, self._fail(), "198.51.100.235")
         self.assertEqual(a3, [])
 
     def test_broken_streak_resets(self):
@@ -233,7 +233,7 @@ class TestRunRuCheckTickingClock(unittest.TestCase):
 
         def http_get(url):
             if "check-udp?" in url:
-                self.assertIn("203.0.113.10", url)
+                self.assertIn("198.51.100.235", url)
                 self.assertIn("46102", url)
                 self.assertIn("node=ru1.node.check-host.net", url)
                 return {"ok": 1, "request_id": "abc"}
@@ -246,7 +246,7 @@ class TestRunRuCheckTickingClock(unittest.TestCase):
             clock["t"] += sec
 
         result = monitor.run_ru_check(
-            "203.0.113.10", 46102, ["ru1.node.check-host.net"],
+            "198.51.100.235", 46102, ["ru1.node.check-host.net"],
             http_get=http_get, sleeper=sleeper, deadline_s=20, now=now,
         )
         self.assertEqual(result, {"ru1": [{"timeout": 1}]})

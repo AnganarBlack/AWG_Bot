@@ -65,7 +65,7 @@ class TestRouting(Base):
         argv, kw = self.calls[0]
         self.assertEqual(argv[0], "ssh")
         self.assertEqual(argv[-1], "exec awg show awg0 dump")
-        self.assertEqual(argv[-2], "root@198.51.100.20")
+        self.assertEqual(argv[-2], "root@198.51.100.17")
         self.assertIn("StrictHostKeyChecking=yes", argv)
         self.assertIn("BatchMode=yes", argv)
         self.assertIn(awgctl.SSH_KEY, argv)
@@ -86,7 +86,7 @@ class TestRouting(Base):
         self.assertEqual(self.calls[0][1]["input"], b"[Peer]\n")
 
     def test_unreachable_marks_down_and_fails_fast(self):
-        self.fake_run(rc=255, err=b"ssh: connect to host 198.51.100.20 port 22: Connection timed out")
+        self.fake_run(rc=255, err=b"ssh: connect to host 198.51.100.17 port 22: Connection timed out")
         with self.assertRaises(AwgError) as cm:
             awgctl.texec(RIGA, "cat /opt/amnezia/awg/awg0.conf")
         self.assertIn("Рига", str(cm.exception))
@@ -121,7 +121,7 @@ class TestPerServer(Base):
         self.addCleanup(lambda: setattr(awgctl, "read_file", orig_rf))
         self.assertTrue(awgctl.tunnel_title(RIGA).startswith("🇱🇻 Рига · AmneziaWG 3.1"))
         text = awgctl.build_conf(RIGA, "PRIV=", "10.8.1.5", "SRVPUB=", "PSK=")
-        self.assertIn("Endpoint = 198.51.100.20:49778", text)     # порт — из живого конфига
+        self.assertIn("Endpoint = 198.51.100.17:49778", text)     # порт — из живого конфига
         self.assertNotIn(awgctl.HOST_NAME, text)
 
     def test_used_ips_scoped_to_server(self):
@@ -424,4 +424,4 @@ class TestRuBackoff(TestBotMultiServer):
         self.assertEqual(hosts, [awgctl.HOST_NAME])   # Рига — на следующем такте
         b._LAST_RU_CALL[0] = 0.0
         b.run_monitor_once(now=20005.0)
-        self.assertEqual(hosts, [awgctl.HOST_NAME, "198.51.100.20"])
+        self.assertEqual(hosts, [awgctl.HOST_NAME, "198.51.100.17"])

@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Образцы данных для юнит-тестов.
 
-Структура awg0.conf и набор полей обфускации — как у живого AmneziaWG;
-ключи в образцах выдуманные. На таком тексте бот читает H1..H4 и I1..I5.
+Конфиг взят с живого сервера (структура и значения обфускации — реальные),
+приватный ключ сервера и публичные ключи пиров заменены на выдуманные.
+Именно на таком тексте бот читает параметры H1..H4 и I1..I5.
 """
 
 # awg0.conf контейнера amnezia-awg2 (порт 49778, обфускация AWG 2.0)
@@ -116,7 +117,7 @@ CLIENTS_TABLE = [
     {"clientId": "PEER0000000000000000000000000000000000000B=",
      "userData": {"clientName": "андрей ноут", "allowedIps": "10.8.1.10/32"}},
     {"clientId": "PEER0000000000000000000000000000000000000D=",
-     "userData": {"clientName": "VPN NL", "allowedIps": "10.8.1.50/32"}},
+     "userData": {"clientName": "Anganar NL", "allowedIps": "10.8.1.50/32"}},
 ]
 
 
@@ -141,56 +142,28 @@ def fake_read_file():
 
 # ── Туннели для тестов ─────────────────────────────────────
 #
-# Встроенный TUNNELS в коде — только локальный awg2, без адресов. Логика бота
-# (несколько туннелей, закрытый для новых выдач, переключатели) проверяется на
-# зафиксированном наборе. Описание «как в проде» (локальный + удалённый) — в
-# PROD_*; адреса здесь из блоков документации RFC 5737, не боевые.
-# Подмена — на месте, в том же словаре: bot.py и тесты держат ссылку на него.
+# Боевой TUNNELS меняется при каждом переезде сервера, а логика бота (несколько
+# туннелей, закрытый для новых выдач, переключатели между ними) — нет. Поэтому
+# тесты гоняются на зафиксированном наборе из двух туннелей, а боевое описание
+# проверяется отдельно, через PROD_*. Подмена — на месте, в том же словаре:
+# bot.py и тесты держат ссылку именно на него.
 import awgctl as _awgctl
 
-# RFC 5737: TEST-NET-1/2/3. Не настоящие серверы.
-DOC_MAIN_IP = "203.0.113.10"       # локальный / основной в PROD_* фикстуре
-DOC_REMOTE_IP = "198.51.100.20"    # удалённый «Рига»
-DOC_LEGACY_IP = "192.0.2.10"       # Endpoint в большинстве юнит-тестов бота
-
-PROD_HOST_NAME = DOC_MAIN_IP
-PROD_TUNNELS = {
-    "awg2": _awgctl.Tunnel(
-        key="awg2",
-        container="amnezia-awg2",
-        iface="awg0",
-        conf="/opt/amnezia/awg/awg0.conf",
-        tool="awg",
-        port=46102,
-        obfuscated=True,
-        vpn_container="amnezia-awg2",
-        vpn_proto="awg",
-        title="AmneziaWG 3.1 · порт 46102",
-        server="Финляндия",
-        flag="🇫🇮",
-    ),
-    "riga": _awgctl.Tunnel(
-        key="riga",
-        container="amnezia-awg2",
-        iface="awg0",
-        conf="/opt/amnezia/awg/awg0.conf",
-        tool="awg",
-        port=36747,
-        obfuscated=True,
-        vpn_container="amnezia-awg2",
-        vpn_proto="awg",
-        title="AmneziaWG 3.1 · порт 36747",
-        server="Рига",
-        flag="🇱🇻",
-        host=DOC_REMOTE_IP,
-        ssh="root@%s" % DOC_REMOTE_IP,
-        moved_at=0,
-        vpn_desc="VPN Riga",
-        note="подключается через приложение AmneziaVPN (ссылка vpn:// или "
-             "анимированный QR); приложение AmneziaWG эту схему маскировки "
-             "пока не понимает",
-    ),
-}
+PROD_TUNNELS = dict(_awgctl.TUNNELS)
+PROD_HOST_NAME = _awgctl.HOST_NAME or "203.0.113.10"
+# Встроенный список — только свой локальный сервер; второй (удалённый) сервер
+# для тестов — вымышленный, адрес из RFC 5737.
+PROD_TUNNELS.setdefault("riga", _awgctl.Tunnel(
+    key="riga", container="amnezia-awg2", iface="awg0",
+    conf="/opt/amnezia/awg/awg0.conf", tool="awg", port=36747, obfuscated=True,
+    vpn_container="amnezia-awg2", vpn_proto="awg",
+    title="AmneziaWG 3.1 · порт 36747", server="Рига", flag="🇱🇻",
+    host="198.51.100.17", ssh="root@198.51.100.17", moved_at=0,
+    vpn_desc="Anganar Riga",
+    note="подключается через приложение AmneziaVPN (ссылка vpn:// или "
+         "анимированный QR); приложение AmneziaWG эту схему маскировки "
+         "пока не понимает",
+))
 
 _awgctl.TUNNELS.clear()
 _awgctl.TUNNELS.update({
@@ -205,5 +178,9 @@ _awgctl.TUNNELS.update({
         vpn_container="amnezia-awg", vpn_proto="awg",
         title="AmneziaWG 3.1 · порт 49900 (только для приложений 3.1)"),
 })
-_awgctl.HOST_NAME = DOC_LEGACY_IP
+_awgctl.HOST_NAME = "203.0.113.55"
 _awgctl.HOST_MOVED_AT = 1790453700
+
+# Первый запуск в тестах заполняет servers.json прежним набором из двух серверов.
+import servers as _servers  # noqa: E402
+_servers.DEFAULTS = dict(PROD_TUNNELS)

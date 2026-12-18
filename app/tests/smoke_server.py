@@ -99,7 +99,7 @@ def run_tunnel(tkey: str) -> None:
                   "параметры обфускации взяты из живого конфига дословно (%d шт)" % len(params))
 
         link = awgctl.build_vpn_link(t, rec["priv"], pub, rec["ip"],
-                                     rec["server_pub"], rec["psk"], "VPN smoke")
+                                     rec["server_pub"], rec["psk"], "Anganar smoke")
         check(link.startswith("vpn://") and len(link) > 200, ".vpn собран")
         dv = load_decode_vpn()
         if dv:

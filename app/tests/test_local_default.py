@@ -266,7 +266,7 @@ class TestMonitorAfterRemoval(LocalBase):
         self.assertEqual(b.monitored_tunnels(), ["riga"])
         self.assertEqual(b.monitor_state_path("riga"), os.path.join(self.d, "monitor_state.riga.json"))
         b.run_monitor_once(now=50000.0)
-        self.assertTrue(calls and all(h == "198.51.100.20" for h, _ in calls))
+        self.assertTrue(calls and all(h == "198.51.100.17" for h, _ in calls))
         self.assertFalse(os.path.exists(os.path.join(self.d, "monitor_state.json")))   # состояние Финляндии не воскресает
         b.render_monitor(1, 2) if False else None
 
@@ -292,7 +292,7 @@ class TestMonitorAfterRemoval(LocalBase):
             b.render_monitor(1, 2)
         finally:
             b.safe_edit = orig
-        self.assertIn("198.51.100.20:", edits[-1])
+        self.assertIn("198.51.100.17:", edits[-1])
         self.assertNotIn("46102", edits[-1])
 
     def test_tcp_block_from_ru_raises_alert_and_recovers(self):

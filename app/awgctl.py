@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Ядро управления пирами AmneziaWG.
+"""Ядро управления пирами Amnezia на сервере anganar.
 
-Работает на основном сервере: в свои контейнеры ходит через `docker exec`,
-в контейнеры других серверов — по SSH с отдельным ключом, которому на той
-стороне разрешён только узкий набор операций (/usr/local/bin/awgbot-remote).
+Работает на основном сервере (Финляндия), в свои контейнеры ходит через
+`docker exec`, в контейнеры других серверов (Рига) — по SSH с отдельным ключом,
+которому на той стороне разрешён только узкий набор операций
+(/usr/local/bin/awgbot-remote).
 Без зависимостей от Telegram — можно дёргать из CLI и тестировать отдельно.
 
 Главный принцип: НИКОГДА не перезапускать интерфейс. Добавление — `awg addconf`,
@@ -25,6 +26,7 @@ import subprocess
 import time
 from zoneinfo import ZoneInfo
 import zlib
+import monitor
 from dataclasses import dataclass, field
 
 BASE = os.environ.get("AWGBOT_BASE", "/opt/awgbot")
@@ -44,17 +46,17 @@ LASTSEEN_PATH = os.path.join(BASE, "lastseen.json")
 # клиенту и включить конфиг обратно будет уже некуда.
 DISABLED_PATH = os.path.join(BASE, "disabled.json")
 
-# Публичный адрес локального сервера: Endpoint во всех выдаваемых конфигах
-# этого хоста. Задаётся через окружение, в код его не зашивают.
-# AWGBOT_HOST — то, что видит клиент; AWGBOT_MAIN_IP — исходящий адрес бота
-# (from= в authorized_keys на удалённых серверах), если он отличается.
-HOST_NAME = os.environ.get("AWGBOT_HOST") or os.environ.get("AWGBOT_MAIN_IP") or ""
+# Публичный адрес локального сервера: Endpoint в выдаваемых конфигах этого хоста.
+# В код адрес не зашит: AWGBOT_HOST — то, что видит клиент; если не задан, servers.py
+# подставляет сюда свой определённый публичный адрес (self_ip).
+# AWGBOT_MAIN_IP — исходящий адрес бота (from= в authorized_keys удалённых
+# серверов), если он отличается от AWGBOT_HOST.
+HOST_NAME = os.environ.get("AWGBOT_HOST") or ""
 MAIN_IP = os.environ.get("AWGBOT_MAIN_IP") or HOST_NAME
-# Момент переезда локального сервера (unix time). Рукопожатие позже этой
-# отметки значит «у человека свежий конфиг». 0 — переездов не было.
-# Задаётся через AWGBOT_HOST_MOVED_AT, если после смены IP нужно отличить
-# тех, кому ещё надо переслать конфиг.
-HOST_MOVED_AT = int(os.environ.get("AWGBOT_HOST_MOVED_AT") or "0")
+# Момент переезда (26.09.2026 20:15 UTC). Старый адрес мёртв, поэтому рукопожатие
+# позже этой отметки возможно только по конфигу с новым Endpoint — так бот
+# отличает перешедших от тех, кому свежий конфиг ещё надо переслать.
+HOST_MOVED_AT = 1792044000   # 15.10.2026 06:00 UTC
 DNS1 = "1.1.1.1"
 DNS2 = "1.0.0.1"
 
@@ -65,6 +67,27 @@ RESERVED_LAST_OCTETS = {0, 1, 255}
 
 class AwgError(Exception):
     pass
+
+
+class AwgLocalError(AwgError):
+    """Не отработала проверка на стороне самого бота (нет процессов, ssh/docker не
+    запустились) — это не значит, что удалённый сервер или контейнер недоступен."""
+
+
+# локальные причины отказа: процесс не создаётся, а не «сервер не отвечает»
+_LOCAL_RES = re.compile(r"resource temporarily unavailable|cannot fork|unable to fork|"
+                        r"fork failed|cannot allocate memory|too many open files|"
+                        r"pthread_create failed", re.I)
+
+
+def short_err(text: str, limit: int = 300) -> str:
+    """Текст ошибки для сообщения: короткий вывод — как есть, длинный (стек, дамп
+    регистров упавшего клиента) — первая осмысленная строка. Иначе Telegram
+    отвечает «message is too long»."""
+    text = (text or "").strip()
+    if len(text) <= limit and text.count("\n") < 5:
+        return text
+    return monitor.first_error_line(text, limit) or text[:limit]
 
 
 # --------------------------------------------------------------------------
@@ -89,7 +112,7 @@ class Tunnel:
     accepts_new: bool = True
     # Сервер, на котором живёт туннель. Пустые host/server — основной сервер:
     # Endpoint берётся из HOST_NAME, подпись без названия сервера.
-    server: str = ""      # название для людей: «Основной», «Рига»
+    server: str = ""      # название для людей: «Финляндия», «Рига»
     flag: str = ""        # эмодзи перед названием
     host: str = ""        # публичный адрес для Endpoint (пусто — HOST_NAME)
     ssh: str = ""         # user@host для удалённого сервера; пусто — локальный docker
@@ -104,34 +127,37 @@ class Tunnel:
 
 
 TUNNELS = {
-    # Локальный туннель, с которым бот стартует на пустом data/. Ключ "awg2"
-    # исторический (callback'и бота). Порт и параметры маскировки читаются из
-    # живого awg0.conf; значения ниже — запасные, пока конфиг ещё не прочитан.
-    # Публичный адрес — AWGBOT_HOST. Другие серверы добавляются из меню бота
-    # и живут в /data/servers.json; в код их не зашивают.
+    # С 15.10.2026 туннель один. Контейнер поднят приложением AmneziaVPN на
+    # новом сервере и уже на протоколе 3.1 (RandomTrailers, HeaderProtectionKey,
+    # настраиваемые тайминги). Ключ "awg2" оставлен прежним, чтобы не трогать
+    # callback'и бота; к старому туннелю 2.0 на порту 49778 отношения не имеет.
     "awg2": Tunnel(
         key="awg2",
         container="amnezia-awg2",
         iface="awg0",
         conf="/opt/amnezia/awg/awg0.conf",
         tool="awg",
-        port=51820,
+        port=46102,
         obfuscated=True,
         vpn_container="amnezia-awg2",
         vpn_proto="awg",
-        title="AmneziaWG 3.1",
-        server="Основной",
-        flag="",
+        title="AmneziaWG 3.1 · порт 46102",
+        server="Финляндия",
+        flag="🇫🇮",
     ),
 }
 # port/title — запасной вариант, если живой awg0.conf ещё не прочитан.
 # Выдаваемые конфиги и подписи берут ListenPort через listen_port()/tunnel_title().
-# Поддержка необфусцированного туннеля в коде сохранена — поля `obfuscated`/
-# `vpn_proto` работают, — так что добавить такой туннель можно записью в
-# servers.json или одной записью в TUNNELS до первого запуска.
+# Туннель «чистый WireGuard» (контейнер amnezia-awg, порт 49849) убран 07.09.2026:
+# клиентов на нём не осталось, выдавать его больше некуда. Поддержка
+# необфусцированного туннеля в коде сохранена — поля `obfuscated`/`vpn_proto`
+# работают, — так что вернуть такой туннель можно одной записью в TUNNELS.
 
 # Встроенное описание — им servers.py заполняет /data/servers.json при первом
 # запуске; дальше список серверов живёт в файле и правится из меню бота.
+# Здесь только свой (локальный) сервер бота, без адреса: адрес определяется сам
+# (servers.ensure_self_ip) или задаётся AWGBOT_HOST. Остальные серверы владелец
+# добавляет из меню — личных адресов в коде нет.
 BUILTIN_TUNNELS = dict(TUNNELS)
 
 # Сервер «по умолчанию»: на нём создаются новые конфиги, на него ведут кнопки
@@ -242,11 +268,16 @@ def dexec(container: str, cmd: str, stdin: str | None = None, check: bool = True
     out = p.stdout.decode("utf-8", "replace")
     err = p.stderr.decode("utf-8", "replace")
     if check and p.returncode != 0:
-        raise AwgError("docker exec %s: rc=%d %s" % (container, p.returncode, err.strip() or out.strip()))
+        raise AwgError("docker exec %s: rc=%d %s" % (container, p.returncode,
+                                                     short_err(err.strip() or out.strip())))
     return out, err, p.returncode
 
 
-def _ssh_argv(t: Tunnel) -> list[str]:
+def _ssh_argv(t: Tunnel, mux: bool = True) -> list[str]:
+    ctl = (["-o", "ControlMaster=auto",
+            "-o", "ControlPath=/tmp/awgbot-ssh-%C",
+            "-o", "ControlPersist=60"] if mux else
+           ["-o", "ControlMaster=no", "-o", "ControlPath=none"])
     return [
         "ssh", "-F", "/dev/null",
         "-i", SSH_KEY, "-o", "IdentitiesOnly=yes",
@@ -257,9 +288,7 @@ def _ssh_argv(t: Tunnel) -> list[str]:
         "-o", "ConnectTimeout=8",
         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
         # одно TCP-соединение на серию команд: снимок туннеля — это три вызова
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPath=/tmp/awgbot-ssh-%C",
-        "-o", "ControlPersist=60",
+    ] + ctl + [
         "-o", "LogLevel=ERROR",
         "-p", str(t.ssh_port), t.ssh,
     ]
@@ -284,30 +313,41 @@ def rexec(t: Tunnel, op: str, stdin: str | None = None, check: bool = True,
     down = server_unavailable(t)
     if down:
         raise AwgError("Сервер %s недоступен: %s" % (t.server or t.ssh, down))
-    try:
-        p = subprocess.run(
-            _ssh_argv(t) + [op],
+
+    def _run(mux: bool):
+        return subprocess.run(
+            _ssh_argv(t, mux) + [op],
             input=(stdin.encode("utf-8") if stdin is not None else None),
             stdin=(subprocess.DEVNULL if stdin is None else None),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=timeout or SSH_TIMEOUT,
         )
+
+    try:
+        p = _run(True)
+        if p.returncode == 255 and b"control master" in p.stderr.lower():
+            # не поднялось общее соединение (ControlMaster) — это ещё не «сервер лежит»:
+            # пробуем один раз напрямую, без мультиплексирования
+            p = _run(False)
     except subprocess.TimeoutExpired:
         _HOST_DOWN[t.ssh] = (time.time(), "нет ответа за %d с" % (timeout or SSH_TIMEOUT))
         raise AwgError("Сервер %s не ответил за %d с" % (t.server or t.ssh, timeout or SSH_TIMEOUT))
     except OSError as e:
-        raise AwgError("ssh не запускается: %s" % e)
+        # ssh не запустился у самого бота (нет процессов, память) — сервер тут ни при чём
+        raise AwgLocalError("ssh не запускается: %s" % e)
     out = p.stdout.decode("utf-8", "replace")
     err = p.stderr.decode("utf-8", "replace")
     if p.returncode == 255:
         # 255 — ошибка самого ssh (нет связи, ключ, host key), а не команды
-        reason = (err.strip().splitlines() or ["ssh rc=255"])[-1][:200]
+        reason = (monitor.first_error_line(err) or "ssh rc=255")[:200]
+        if _LOCAL_RES.search(err):
+            raise AwgLocalError("ssh не отработал на стороне бота: %s" % reason)
         _HOST_DOWN[t.ssh] = (time.time(), reason)
         raise AwgError("Сервер %s недоступен: %s" % (t.server or t.ssh, reason))
     _HOST_DOWN.pop(t.ssh, None)
     if check and p.returncode != 0:
         raise AwgError("%s %s: rc=%d %s" % (t.server or t.ssh, t.container, p.returncode,
-                                            err.strip() or out.strip()))
+                                            short_err(err.strip() or out.strip())))
     return out, err, p.returncode
 
 
@@ -376,6 +416,8 @@ def remote_run(t: Tunnel, argv: list[str]):
         if argv[:2] == ["docker", "exec"] and len(argv) > 3:
             return rexec(t, "exec " + " ".join(argv[3:]), check=False)
         return "", "unsupported argv", 2
+    except AwgLocalError as e:
+        return "", "CHECK_FAILED %s" % e, 255
     except AwgError as e:
         return "", "SERVER_UNREACHABLE %s" % e, 255
 

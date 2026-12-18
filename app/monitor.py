@@ -101,6 +101,33 @@ def merge_config(raw: dict | None) -> dict:
 # локальная проверка
 # --------------------------------------------------------------------------
 
+_DUMP_LINE = re.compile(
+    r"^(goroutine\b|runtime:|stack:|SIGABRT|SIGSEGV|PC=|fatal error|panic:|created by |"
+    r"Traceback|File \"|\^ |[0-9a-f]{8,}:|"
+    r"(r[a-z0-9]{1,3}|e?flags|[cdefgs]s)\s+0x[0-9a-f]+\s*$)",
+    re.I)
+
+
+def first_error_line(text: str, limit: int = 160) -> str:
+    """Первая осмысленная строка вывода команды: без пустых, без стека и дампа
+    регистров (у упавшего docker-клиента хвост вывода — это `gs 0x0`)."""
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or _DUMP_LINE.match(line):
+            continue
+        return line[:limit]
+    return ""
+
+
+# «контейнера нет» — только когда docker так и сказал; любой другой отказ inspect
+# (нет процессов/памяти, демон не отвечает, docker упал) — это сбой самой проверки
+_NO_CONTAINER = re.compile(r"no such (object|container)|container .*not found|"
+                           r"(object|container) .*not found", re.I)
+# интерфейса нет — только когда awg так и сказал
+_NO_IFACE = re.compile(r"no such device|unable to access interface|does not exist|"
+                       r"no such file|not found", re.I)
+
+
 @dataclass
 class LocalSnapshot:
     container_exists: bool = False
@@ -111,12 +138,15 @@ class LocalSnapshot:
     listen_port: int | None = None
     error: str = ""
     unreachable: bool = False     # удалённый сервер не ответил по SSH
+    check_failed: bool = False    # сама проверка не отработала (нет процессов, docker упал…)
 
     @property
     def health(self) -> str:
         """Одно слово для стейт-машины: ok / unreachable / missing / stopped / iface_down / bad_port."""
         if self.unreachable:
             return "unreachable"
+        if self.check_failed:
+            return "check_failed"
         if self.error and not self.container_exists:
             return "missing"
         if not self.container_exists:
@@ -158,20 +188,28 @@ def probe_local(runner: Callable, cfg: dict) -> LocalSnapshot:
     snap = LocalSnapshot()
     out, err, rc = runner(["docker", "inspect", name])
     if rc != 0:
-        snap.error = (err or out or "inspect failed").strip().splitlines()[-1][:300]
+        raw = (err or out or "inspect failed")
+        snap.error = first_error_line(raw) or "inspect failed"
         if "SERVER_UNREACHABLE" in (err or ""):
             snap.unreachable = True
             snap.error = snap.error.replace("SERVER_UNREACHABLE", "").strip()
             return snap
-        # «No such object» — контейнера нет
-        if re.search(r"no such|not found", snap.error, re.I):
+        if "CHECK_FAILED" in (err or ""):
+            snap.check_failed = True
+            snap.error = snap.error.replace("CHECK_FAILED", "").strip()
+            return snap
+        if _NO_CONTAINER.search(raw):
+            # «No such object» — контейнера действительно нет
             snap.container_exists = False
+        else:
+            snap.check_failed = True
         return snap
     try:
         data = json.loads(out)
         inspect = data[0] if isinstance(data, list) else data
     except (ValueError, IndexError, TypeError) as e:
         snap.error = "inspect json: %s" % e
+        snap.check_failed = True
         return snap
     snap.container_exists = True
     snap.running, snap.status, snap.restart_count = parse_inspect_status(inspect)
@@ -181,8 +219,12 @@ def probe_local(runner: Callable, cfg: dict) -> LocalSnapshot:
            "show", cfg.get("iface") or DEFAULT_IFACE]
     out, err, rc = runner(cmd)
     if rc != 0:
-        snap.error = (err or out or "awg show failed").strip().splitlines()[-1][:300]
+        raw = (err or out or "awg show failed")
+        snap.error = first_error_line(raw) or "awg show failed"
         snap.iface_up = False
+        if not _NO_IFACE.search(raw):
+            # awg не ответил по-человечески (docker exec не запустился и т. п.)
+            snap.check_failed = True
         return snap
     snap.iface_up, snap.listen_port = parse_awg_show(out, cfg.get("iface") or DEFAULT_IFACE)
     expected = int(cfg.get("expected_port") or 0)
@@ -493,6 +535,8 @@ _LOCAL_FAIL_TEXT = {
     "stopped": "контейнер {container} не запущен ({status})",
     "iface_down": "контейнер {container} запущен, но интерфейс {iface} не поднят",
     "bad_port": "интерфейс {iface} слушает порт {port}, ожидали {expected}",
+    "check_failed": ("не удалось проверить туннель — сама проверка не отработала; "
+                     "это не значит, что контейнер {container} пропал"),
 }
 
 
@@ -505,7 +549,7 @@ def format_local_fail(health: str, snap: LocalSnapshot, cfg: dict) -> str:
         port=snap.listen_port,
         expected=cfg.get("expected_port"),
     )
-    extra = ("\n<code>%s</code>" % _esc_plain(snap.error)) if snap.error else ""
+    extra = ("\n<code>%s</code>" % _esc_plain(first_error_line(snap.error))) if snap.error else ""
     return "🚨 <b>Туннель Amnezia%s</b>\n%s%s" % (_srv(cfg), body, extra)
 
 
@@ -586,10 +630,12 @@ def tick_local(now: float, cfg: dict, rt: Runtime, snap: LocalSnapshot) -> list[
     if snap.container_exists:
         rt.last_restart_count = snap.restart_count
 
-    if health == "unreachable":
+    if health in ("unreachable", "check_failed"):
         rt.local_unreach_streak += 1
-        if rt.local_unreach_streak < 2 and prev == "ok":
-            # один обрыв SSH (рестарт бота, краткий таймаут) — ещё не авария
+        # один обрыв SSH (рестарт бота, краткий таймаут) — ещё не авария;
+        # сбой самой проверки подтверждаем дольше: 3 такта подряд
+        need = 2 if health == "unreachable" else 3
+        if rt.local_unreach_streak < need and prev == "ok":
             health = "ok"
     else:
         rt.local_unreach_streak = 0

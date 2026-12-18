@@ -169,7 +169,15 @@ class TestSelfIp(UIBase):
         super().setUp()
         self.saved_env = os.environ.pop("AWGBOT_MAIN_IP", None)
         self.saved_ip = (servers.SELF_IP, servers.MAIN_IP)
-        servers.SELF_IP = ""
+        servers.SELF_IP = servers.MAIN_IP = ""
+        # свой адрес, записанный прежними тестами в процессе, сюда не наследуем
+        try:
+            raw = self.raw()
+            raw.pop("self_ip", None)
+            with open(servers.servers_path(), "w", encoding="utf-8") as f:
+                json.dump(raw, f)
+        except OSError:
+            pass
 
     def tearDown(self):
         servers.SELF_IP, servers.MAIN_IP = self.saved_ip
@@ -208,7 +216,8 @@ class TestSelfIp(UIBase):
 
     def test_is_self(self):
         servers.SELF_IP = "198.18.7.7"
-        for h in ("198.18.7.7", "127.0.0.1", "127.1.2.3", "172.17.0.1", SELF):
+        servers.MAIN_IP = "198.18.7.7"
+        for h in ("198.18.7.7", "127.0.0.1", "127.1.2.3", "172.17.0.1"):
             self.assertTrue(servers.is_self(h), h)
         self.assertFalse(servers.is_self("198.51.100.20"))
         self.assertFalse(servers.is_self("8.8.8.8"))
@@ -222,6 +231,7 @@ class TestSelfIp(UIBase):
             servers.docker_gateway = orig
 
     def test_old_ssh_add_refuses_own_address(self):
+        servers.SELF_IP = SELF
         with self.assertRaises(AwgError):
             servers.add_server(SELF, "pw", "x", connect=lambda *a: ts.FakeConn(*a))
 

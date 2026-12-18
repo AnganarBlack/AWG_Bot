@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Список серверов бота: хранится в /data/servers.json, правится из меню.
 
-Основной сервер (туннель awg2) — локальный docker, там же живёт сам бот.
+Основной сервер (Финляндия, туннель awg2) — локальный docker, там же живёт сам бот.
 Убрать можно любой сервер, кроме последнего; сервер по умолчанию — поле "default".
 Остальные — по SSH с общим ключом бота (data/ssh/id_ed25519), у каждого свой
 закреплённый known_hosts. Добавление: пароль root используется ОДИН раз, чтобы
@@ -21,6 +21,7 @@ import re
 import threading
 import time
 
+import amnezia_install
 import awgctl
 from awgctl import AwgError, Tunnel, TUNNELS
 
@@ -149,30 +150,60 @@ def detect_public_ip() -> str:
     return ""
 
 
-def ensure_self_ip(detect=None) -> str:
-    """Свой публичный адрес бота: AWGBOT_MAIN_IP (главнее всего) → записанный в
-    servers.json → встроенный → определить через сеть. Найденное запоминается в
-    servers.json ("self_ip"), так что сеть нужна один раз. Он же — from= в
-    authorized_keys удалённых серверов."""
+SELF_IP_REFRESH_SEC = 600       # не чаще раза в 10 минут перепроверять свой адрес по сети
+_SELF_CHECKED = [0.0]
+
+
+def ensure_self_ip(detect=None, refresh: bool = False) -> str:
+    """Свой публичный адрес бота. В коде адрес не зашит. Порядок:
+    AWGBOT_MAIN_IP (главнее всего) → текущий адрес по сети (ipify и т.п.) →
+    записанный в servers.json → AWGBOT_HOST. При запуске (refresh=True) адрес
+    перепроверяется по сети, поэтому смена IP сервера подхватывается сама;
+    без сети остаётся записанный. Найденное запоминается в servers.json
+    ("self_ip"). Он же — from= в authorized_keys удалённых серверов и, если не
+    задан AWGBOT_HOST, Endpoint локального сервера."""
     global SELF_IP, MAIN_IP
+    prev = SELF_IP or load_self_ip()
     ip = (os.environ.get("AWGBOT_MAIN_IP") or "").strip()
     if not _valid_ip(ip):
-        ip = load_self_ip()
+        if refresh or not _valid_ip(prev):
+            _SELF_CHECKED[0] = time.time()
+            try:
+                ip = (detect or detect_public_ip)() or ""
+            except Exception:
+                ip = ""
+        if not _valid_ip(ip):
+            ip = prev
     if not _valid_ip(ip) and _valid_ip(MAIN_IP or ""):
         ip = MAIN_IP
-    if not _valid_ip(ip):
-        try:
-            ip = (detect or detect_public_ip)() or ""
-        except Exception:
-            ip = ""
     if not _valid_ip(ip):
         return ""
     SELF_IP = ip
     MAIN_IP = ip
+    awgctl.MAIN_IP = ip
+    if not (os.environ.get("AWGBOT_HOST") or "").strip():
+        awgctl.HOST_NAME = ip
     if os.path.exists(servers_path()) and load_self_ip() != ip:
-        save_servers(load_servers() or list(TUNNELS.values()))
+        items = load_servers() or list(TUNNELS.values())
+        if _valid_ip(prev) and prev != ip:
+            # локальный сервер, записанный со старым своим адресом, — на новый
+            items = [dataclasses.replace(t, host=ip) if (not awgctl.is_remote(t) and t.host == prev) else t
+                     for t in items]
+            awgctl.audit("SELF_IP changed %s -> %s" % (prev, ip))
+        save_servers(items)
+        apply(items)
         awgctl.audit("SELF_IP saved")
     return ip
+
+
+def refresh_self_ip(detect=None) -> str:
+    """Перепроверить свой адрес, но не чаще SELF_IP_REFRESH_SEC. Зовётся перед
+    проверкой «это сам сервер бота?» при добавлении сервера."""
+    if (os.environ.get("AWGBOT_MAIN_IP") or "").strip():
+        return ensure_self_ip(detect)
+    if SELF_IP and time.time() - _SELF_CHECKED[0] < SELF_IP_REFRESH_SEC:
+        return SELF_IP
+    return ensure_self_ip(detect, refresh=True)
 
 
 def docker_gateway() -> str:
@@ -194,7 +225,11 @@ def is_self(host: str) -> bool:
     """Адрес — это сам сервер бота: его публичный IP, loopback или шлюз docker."""
     if not host:
         return False
-    if host in (MAIN_IP, SELF_IP) or host.startswith("127.") or host in ("0.0.0.0", "172.17.0.1"):
+    # Без сетевых запросов: адрес уже определён при запуске (ensure_self_ip) или
+    # перепроверен перед добавлением сервера (refresh_self_ip). Если в памяти его
+    # нет — берём записанный в servers.json.
+    known = SELF_IP or load_self_ip()
+    if host in (MAIN_IP, SELF_IP, known) or host.startswith("127.") or host in ("0.0.0.0", "172.17.0.1"):
         return True
     if host == docker_gateway():
         return True
@@ -238,10 +273,10 @@ def apply(items: list[Tunnel], default: str | None = None) -> None:
 
 
 def init_servers() -> list[Tunnel]:
-    """Прочитать servers.json. Файла нет (самый первый запуск) — создать из
-    встроенного описания. Если сервер из файла убрали, обратно он не
-    возвращается. Старый файл без "default" получает его: локальный awg2,
-    пока он есть, иначе первый сервер."""
+    """Прочитать servers.json. Файла нет (самый первый запуск) — создать из прежнего
+    описания. Если сервера (в том числе Финляндии) из файла убрали, обратно он не
+    возвращается. Старый файл без "default" получает его: Финляндия, пока она есть,
+    иначе первый сервер."""
     global SELF_IP
     SELF_IP = load_self_ip() or SELF_IP
     items = load_servers()
@@ -354,6 +389,17 @@ def auth_line(pub: str) -> str:
     return 'restrict,from="%s",command="%s" %s' % (MAIN_IP, WRAPPER_DST, pub)
 
 
+class NeedInstall(AwgError):
+    """На сервере нет docker/python3 или контейнера amnezia-awg2 — можно поставить.
+
+    Ничего на сервере ещё не менялось. fingerprint — ключ хоста этого
+    подключения: повторное подключение для установки обязано увидеть тот же."""
+
+    def __init__(self, host: str, fingerprint: str, missing: list[str]):
+        self.host, self.fingerprint, self.missing = host, fingerprint, list(missing)
+        super().__init__("На сервере %s нет: %s" % (host, ", ".join(missing)))
+
+
 def _must(conn, cmd, what, stdin=None):
     out, err, rc = conn.run(cmd, stdin=stdin)
     if rc != 0:
@@ -362,11 +408,18 @@ def _must(conn, cmd, what, stdin=None):
 
 
 def add_server(target: str, password: str, name: str, flag: str = "",
-               progress=None, connect=None, update: bool = False, key: str | None = None) -> dict:
+               progress=None, connect=None, update: bool = False, key: str | None = None,
+               install: bool = False, expect_fp: str = "",
+               installer=None) -> dict:
     """Подключить сервер. Возвращает {"tunnel", "fingerprint", "port", "peers", "key_added"}.
 
     update=True — сервер уже есть в списке: переустановить обёртку и ключ
     (идемпотентно), обновить запись, ключ туннеля оставить прежним.
+
+    Нет docker/python3 или контейнера amnezia-awg2: без install — NeedInstall
+    (на сервере ничего не тронуто), с install=True — сначала ставится AmneziaWG
+    (amnezia_install.install), потом всё как обычно. expect_fp — ключ хоста,
+    увиденный при первом подключении: другой ключ — отказ без изменений.
     """
     say = progress or (lambda s: None)
     user, host, port = parse_target(target)
@@ -382,7 +435,17 @@ def add_server(target: str, password: str, name: str, flag: str = "",
         wrapper = f.read()
 
     say("Подключаюсь к %s…" % host)
-    conn = (connect or ParamikoConn)(host, port, user, password)
+    try:
+        conn = (connect or ParamikoConn)(host, port, user, password)
+    except Exception as e:
+        # пароль сюда не попадает: ParamikoConn пишет только причину (пароль не подошёл,
+        # имя класса ошибки сети)
+        why = str(e) if isinstance(e, AwgError) else e.__class__.__name__
+        awgctl.audit("SERVER %s CONNECT FAILED %s@%s:%d: %s" % ("UPDATE" if update else "ADD", user,
+                                                            host, port, why[:200]))
+        if isinstance(e, AwgError):
+            raise
+        raise AwgError("Не удалось подключиться к %s:%d: %s" % (host, port, e.__class__.__name__))
     password = None                                   # дальше пароль не нужен
     ts = time.strftime("%Y%m%d-%H%M%S")
     undo: list[str] = []
@@ -391,9 +454,19 @@ def add_server(target: str, password: str, name: str, flag: str = "",
     kh_backup = None
     try:
         fp = fingerprint(conn.key_b64)
+        if expect_fp and fp != expect_fp:
+            raise AwgError("Ключ сервера изменился с прошлого подключения (%s → %s) — "
+                           "ничего не ставлю" % (expect_fp, fp))
         say("Ключ сервера: %s %s\nПроверяю docker и AmneziaWG…" % (conn.key_type, fp))
-        _must(conn, "command -v docker >/dev/null && command -v python3 >/dev/null",
-              "На сервере нет docker или python3")
+        installed = None
+        missing = _missing(conn)
+        if missing and install:
+            installed = (installer or amnezia_install.install)(conn, say, undo)
+            missing = _missing(conn)
+            if missing:
+                raise AwgError("После установки всё ещё нет: %s" % ", ".join(missing))
+        elif missing:
+            raise NeedInstall(host, fp, missing)
         out = _must(conn, "docker inspect -f '{{.State.Running}}' %s" % CONTAINER,
                     "Нет контейнера %s" % CONTAINER)
         if out.strip() != "true":
@@ -438,7 +511,7 @@ def add_server(target: str, password: str, name: str, flag: str = "",
                    obfuscated=True, vpn_container=CONTAINER, vpn_proto="awg", title="",
                    server=name, flag=(flag or "").strip()[:8], host=host,
                    ssh="%s@%s" % (user, host), ssh_port=port, moved_at=0,
-                   vpn_desc=(existing.vpn_desc if existing else "VPN %s" % name),
+                   vpn_desc=(existing.vpn_desc if existing else "Anganar %s" % name),
                    note=(existing.note if existing else ""), known_hosts=kh_name)
         awgctl._HOST_DOWN.pop(t.ssh, None)
         conf_text, _, _ = awgctl.rexec(t, "exec cat %s" % CONF)
@@ -464,7 +537,8 @@ def add_server(target: str, password: str, name: str, flag: str = "",
         awgctl.audit("SERVER %s %s %s:%d fp=%s key=%s" % ("UPDATE" if existing else "ADD", tkey, host,
                                                           port, fp, "added" if key_added else "present"))
         return {"tunnel": t, "fingerprint": fp, "key_type": conn.key_type, "port": lport,
-                "peers": len(sc.peers), "key_added": key_added, "updated": bool(existing)}
+                "peers": len(sc.peers), "key_added": key_added, "updated": bool(existing),
+                "installed": installed}
     except Exception as e:
         # откат всего, что успели поставить, — тем же одноразовым подключением
         for cmd in reversed(undo):
@@ -480,12 +554,81 @@ def add_server(target: str, password: str, name: str, flag: str = "",
                 os.remove(kh_path)
         except OSError:
             pass
-        awgctl.audit("SERVER ADD FAILED %s: %s" % (host, str(e)[:200]))
+        if isinstance(e, NeedInstall):
+            awgctl.audit("SERVER ADD NEEDS INSTALL %s: %s" % (host, ",".join(e.missing)))
+        else:
+            awgctl.audit("SERVER ADD FAILED %s: %s" % (host, str(e)[:200]))
         if isinstance(e, AwgError):
             raise
         raise AwgError("%s: %s" % (e.__class__.__name__, e))
     finally:
         conn.close()
+
+
+_DOCKER_DOWN = re.compile(r"cannot connect to the docker daemon|is the docker daemon running|"
+                          r"docker daemon is not running|error during connect", re.I)
+_DOCKER_DENIED = re.compile(r"permission denied", re.I)
+ROOT_REQUIRED = ("Для добавления сервера и установки AmneziaWG нужен вход под <b>root</b>. "
+                 "Добавь сервер заново как <code>root@адрес</code>.")
+
+
+def _remote_is_root(conn) -> bool:
+    try:
+        out, _, rc = conn.run("id -u")
+    except Exception:
+        return True          # не смогли узнать — ведём себя как раньше
+    return rc != 0 or (out or "").strip() in ("", "0")
+
+
+def _short(s: str) -> str:
+    return " ".join((s or "").split())[:120] or "docker не отвечает"
+
+
+def _missing(conn) -> list[str]:
+    """Чего не хватает для установки бота: [] — docker, python3 и контейнер на месте.
+
+    Только «можно доставить»: нет docker/python3 или контейнера вовсе. Контейнер
+    есть, но остановлен, или нет конфига — это не сюда (решает владелец, бот не
+    пересоздаёт чужой AmneziaWG с клиентами).
+
+    Отдельно — понятные отказы вместо «Нет контейнера amnezia-awg2»:
+    вход не под root / нет прав на docker, docker установлен, но не запущен."""
+    out, err, rc = conn.run("command -v docker >/dev/null && command -v python3 >/dev/null")
+    if rc != 0:
+        out2, _, _ = conn.run("command -v docker >/dev/null && echo d; command -v python3 >/dev/null && echo p")
+        have = out2.split()
+        miss = [x for x, k in (("docker", "d"), ("python3", "p")) if k not in have]
+        if not _remote_is_root(conn):
+            raise AwgError("Вход выполнен не под root — проверить docker и поставить AmneziaWG бот "
+                           "не сможет. " + ROOT_REQUIRED)
+        if "docker" in miss:
+            miss.append(CONTAINER)
+        return miss or ["docker", "python3"]
+    out, err, rc = conn.run("docker inspect -f '{{.State.Running}}' %s" % CONTAINER)
+    if rc == 0:
+        return []
+    text = (err or "") + "\n" + (out or "")
+    if re.search(r"no such (object|container)", text, re.I):
+        if not _remote_is_root(conn):
+            raise AwgError("Вход выполнен не под root. " + ROOT_REQUIRED)
+        return [CONTAINER]
+    if _DOCKER_DENIED.search(text):
+        raise AwgError("Нет прав на docker на этом сервере (%s). " % _short(err or out) + ROOT_REQUIRED)
+    if _DOCKER_DOWN.search(text):
+        if not _remote_is_root(conn):
+            raise AwgError("Docker на этом сервере установлен, но не запущен, а вход не под root. "
+                           + ROOT_REQUIRED)
+        o2, e2, rc2 = conn.run("systemctl start docker 2>/dev/null || service docker start 2>/dev/null; "
+                              "docker inspect -f '{{.State.Running}}' %s" % CONTAINER)
+        if rc2 == 0:
+            return []
+        t2 = (e2 or "") + "\n" + (o2 or "")
+        if re.search(r"no such (object|container)", t2, re.I):
+            return [CONTAINER]
+        raise AwgError("Docker на этом сервере установлен, но не запущен, и запустить его не удалось "
+                       "(%s). Запусти его на сервере (<code>systemctl start docker</code>) и добавь "
+                       "сервер снова." % _short(err or out))
+    return []
 
 
 def local_container_state(container: str = None) -> tuple[str, str]:
@@ -508,7 +651,17 @@ def local_container_state(container: str = None) -> tuple[str, str]:
 
 def add_local(name: str, flag: str = "", state_fn=None, key: str | None = None) -> dict:
     """Добавить в бот СЕБЯ: контейнер amnezia-awg2 на этом же сервере, через docker.sock,
-    без SSH и пароля. Ключ — прежний awg2, если свободен. Возвращает {"tunnel","port","peers"}."""
+    без SSH и пароля. Ключ — прежний awg2, если свободен. Возвращает {"tunnel","port","peers"}.
+    Неудачная попытка пишется в audit.log."""
+    try:
+        return _add_local(name, flag, state_fn, key)
+    except AwgError as e:
+        import re as _re
+        awgctl.audit("SERVER ADD LOCAL FAILED: %s" % re.sub(r"<[^>]+>", "", str(e))[:200])
+        raise
+
+
+def _add_local(name: str, flag: str = "", state_fn=None, key: str | None = None) -> dict:
     if local_server():
         raise AwgError("Локальный сервер уже в боте: %s" %
                        (awgctl.server_label(local_server()) or local_server().key))
@@ -517,8 +670,10 @@ def add_local(name: str, flag: str = "", state_fn=None, key: str | None = None) 
         raise AwgError("Бот не достаёт до docker на этом сервере (%s). Нужен проброшенный "
                        "/var/run/docker.sock." % (why or "docker недоступен"))
     if st == "absent":
-        raise AwgError("На этом сервере нет контейнера <code>%s</code> — AmneziaWG здесь не установлен. "
-                       "Сначала поставь его приложением AmneziaVPN, потом добавь сервер снова." % CONTAINER)
+        raise AwgError("Это собственный сервер бота, и AmneziaWG на нём не установлен "
+                       "(нет контейнера <code>%s</code>). Автоматическая установка AmneziaWG "
+                       "работает только для удалённых серверов. Поставь AmneziaWG на этот сервер "
+                       "вручную (например, приложением AmneziaVPN) и добавь сервер снова." % CONTAINER)
     if st == "stopped":
         raise AwgError("Контейнер <code>%s</code> на этом сервере не запущен. Запусти его "
                        "(<code>docker start %s</code>) и повтори." % (CONTAINER, CONTAINER))
