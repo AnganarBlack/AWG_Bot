@@ -296,7 +296,7 @@ def probe(conn) -> dict:
 
 
 def install(conn, say=None, undo: list | None = None, rng: random.Random | None = None,
-            keygen=None) -> dict:
+            keygen=None, changes: dict | None = None) -> dict:
     """Довести сервер до работающего amnezia-awg2. Уже стоящее не трогает:
     есть контейнер — только python3/docker, если их нет. Возвращает
     {"port", "created", "docker_installed", "python_installed"}.
@@ -305,16 +305,26 @@ def install(conn, say=None, undo: list | None = None, rng: random.Random | None 
     для контейнера, созданного здесь же."""
     say = say or (lambda s: None)
     undo = undo if undo is not None else []
+    changes = changes if changes is not None else {}
+
+    def mark(untracked: bool):
+        # untracked: пакеты, каталоги, сеть и образ при откате не удаляются
+        changes["started"] = True
+        if untracked:
+            changes["untracked"] = True
+
     st = probe(conn)
     if not st["root"]:
         raise AwgError("Установка нужна под root: войди как root@сервер")
     res = {"port": 0, "created": False, "docker_installed": False, "python_installed": False}
     if not st["python3"]:
         say("Ставлю python3…")
+        mark(True)
         _run(conn, "sh -s", "Установка python3", stdin=INSTALL_PYTHON, timeout=INSTALL_TIMEOUT)
         res["python_installed"] = True
     if not st["docker"] or not st["daemon"]:
         say("Ставлю Docker (пару минут)…")
+        mark(True)
         _run(conn, "sh -s", "Установка Docker", stdin=INSTALL_DOCKER, timeout=INSTALL_TIMEOUT)
         res["docker_installed"] = not st["docker"]
         st = probe(conn)
@@ -323,6 +333,7 @@ def install(conn, say=None, undo: list | None = None, rng: random.Random | None 
     if st["container"] != "absent":
         return res                                        # контейнер есть — его не трогаем
 
+    mark(True)
     say("Готовлю хост (/opt/amnezia, сеть %s)…" % DNS_NET)
     _run(conn, "mkdir -p %s && (docker network ls --format '{{.Name}}' | grep -qx %s || "
                "docker network create --driver bridge --subnet=172.29.172.0/24 "
@@ -344,6 +355,7 @@ def install(conn, say=None, undo: list | None = None, rng: random.Random | None 
                "--sysctl=\"net.ipv4.conf.all.src_valid_mark=1\" --name %s %s"
                % (port, port, CONTAINER, CONTAINER), "Запуск контейнера")
     undo.append("docker rm -f %s" % CONTAINER)
+    mark(True)      # сам контейнер откатывается, но образ, каталог и сеть остаются
     res["created"] = True
     conn.run("docker network connect %s %s" % (DNS_NET, CONTAINER), timeout=60)
 

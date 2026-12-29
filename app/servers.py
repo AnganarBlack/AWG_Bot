@@ -332,6 +332,16 @@ def fingerprint(key_b64: str) -> str:
     return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
 
 
+def _exc_detail(e: BaseException, password: str | None = None) -> str:
+    """Короткий текст ошибки для audit.log: класс + сообщение, одной строкой,
+    без пароля (на случай, если он вдруг попал в текст исключения)."""
+    text = " ".join(str(e).split())
+    if password:
+        text = text.replace(password, "***")
+    name = e.__class__.__name__
+    return ("%s: %s" % (name, text) if text and text != name else name)[:200]
+
+
 class ParamikoConn:
     """Одноразовое подключение по паролю. Ключ хоста запоминается, не проверяется
     (его ещё негде проверить) — отпечаток показывается владельцу и закрепляется."""
@@ -350,10 +360,14 @@ class ParamikoConn:
             self.c.connect(host, port=port, username=user, password=password, timeout=15,
                            auth_timeout=20, banner_timeout=20, look_for_keys=False,
                            allow_agent=False)
-        except paramiko.AuthenticationException:
-            raise AwgError("Пароль не подошёл")
+        except paramiko.AuthenticationException as e:
+            err = AwgError("Пароль не подошёл")
+            err.detail = _exc_detail(e, password)
+            raise err
         except Exception as e:
-            raise AwgError("Не удалось подключиться к %s:%d: %s" % (host, port, e.__class__.__name__))
+            err = AwgError("Не удалось подключиться к %s:%d: %s" % (host, port, e.__class__.__name__))
+            err.detail = _exc_detail(e, password)
+            raise err
         k = seen.get("key") or self.c.get_transport().get_remote_server_key()
         self.key_type, self.key_b64 = k.get_name(), k.get_base64()
 
@@ -441,14 +455,21 @@ def add_server(target: str, password: str, name: str, flag: str = "",
         # пароль сюда не попадает: ParamikoConn пишет только причину (пароль не подошёл,
         # имя класса ошибки сети)
         why = str(e) if isinstance(e, AwgError) else e.__class__.__name__
+        detail = getattr(e, "detail", "") or _exc_detail(e, password)
+        if detail and detail != why:
+            why = "%s [%s]" % (why, detail)
+        why = " ".join(why.split())
+        if password:
+            why = why.replace(password, "***")
         awgctl.audit("SERVER %s CONNECT FAILED %s@%s:%d: %s" % ("UPDATE" if update else "ADD", user,
-                                                            host, port, why[:200]))
+                                                            host, port, why[:300]))
         if isinstance(e, AwgError):
             raise
         raise AwgError("Не удалось подключиться к %s:%d: %s" % (host, port, e.__class__.__name__))
     password = None                                   # дальше пароль не нужен
     ts = time.strftime("%Y%m%d-%H%M%S")
     undo: list[str] = []
+    changes = {"started": False, "untracked": False}   # меняли ли сервер; осталось ли то, что не откатывается
     kh_name = "known_hosts.%s" % tkey
     kh_path = os.path.join(awgctl.SSH_DIR, kh_name)
     kh_backup = None
@@ -461,7 +482,7 @@ def add_server(target: str, password: str, name: str, flag: str = "",
         installed = None
         missing = _missing(conn)
         if missing and install:
-            installed = (installer or amnezia_install.install)(conn, say, undo)
+            installed = (installer or amnezia_install.install)(conn, say, undo, changes=changes)
             missing = _missing(conn)
             if missing:
                 raise AwgError("После установки всё ещё нет: %s" % ", ".join(missing))
@@ -474,6 +495,7 @@ def add_server(target: str, password: str, name: str, flag: str = "",
         _must(conn, "docker exec %s test -f %s" % (CONTAINER, CONF), "Нет %s в контейнере" % CONF)
 
         say("Ставлю обёртку и ключ бота…")
+        changes["started"] = True
         out = _must(conn,
                     "umask 077; mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys "
                     "&& chmod 600 ~/.ssh/authorized_keys "
@@ -541,11 +563,16 @@ def add_server(target: str, password: str, name: str, flag: str = "",
                 "installed": installed}
     except Exception as e:
         # откат всего, что успели поставить, — тем же одноразовым подключением
+        undo_ok = undo_bad = 0
         for cmd in reversed(undo):
             try:
-                conn.run(cmd)
+                _, _, rc = conn.run(cmd)
+                if rc == 0:
+                    undo_ok += 1
+                else:
+                    undo_bad += 1
             except Exception:
-                pass
+                undo_bad += 1
         try:
             if kh_backup is not None:
                 with open(kh_path, "w", encoding="utf-8") as f:
@@ -554,13 +581,22 @@ def add_server(target: str, password: str, name: str, flag: str = "",
                 os.remove(kh_path)
         except OSError:
             pass
+        if not changes["started"]:
+            rb = "none"
+        elif undo_bad and not undo_ok:
+            rb = "failed"
+        elif undo_bad or changes["untracked"] or not undo:
+            rb = "partial"
+        else:
+            rb = "done"
         if isinstance(e, NeedInstall):
             awgctl.audit("SERVER ADD NEEDS INSTALL %s: %s" % (host, ",".join(e.missing)))
         else:
-            awgctl.audit("SERVER ADD FAILED %s: %s" % (host, str(e)[:200]))
-        if isinstance(e, AwgError):
-            raise
-        raise AwgError("%s: %s" % (e.__class__.__name__, e))
+            awgctl.audit("SERVER ADD FAILED %s: %s (rollback: %s)" % (host, str(e)[:200], rb))
+        if not isinstance(e, AwgError):
+            e = AwgError("%s: %s" % (e.__class__.__name__, e))
+        e.rollback = rb
+        raise e
     finally:
         conn.close()
 

@@ -1700,6 +1700,7 @@ def _flag_chosen(uid, chat_id, mid, p: dict, flag: str) -> None:
                 "ни в файлах, ни в журнале." % (esc(p["flag"]), esc(p["name"])))
 
 
+_INSTALL_LOCK = threading.Lock()   # двойное нажатие «Установить» не запускает две установки
 SRV_INSTALL_TTL = 300           # сколько пароль ждёт «✅ Установить» в памяти
 
 
@@ -1709,12 +1710,13 @@ def _forget_install(uid: int, tok: str | None = None) -> dict | None:
     if not p or p.get("what") != "srv_install" or (tok is not None and p.get("tok") != tok):
         return None
     PENDING.pop(uid, None)
-    p.pop("password", None)
     return p
 
 
 def _install_expired(uid: int, tok: str, chat_id, mid) -> None:
-    if _forget_install(uid, tok) is not None:
+    p = _forget_install(uid, tok)
+    if p is not None:
+        p.pop("password", None)
         render_servers(chat_id, mid, note="⌛ Подтверждение установки истекло — пароль забыт. "
                                           "Начни добавление заново.")
 
@@ -1751,6 +1753,21 @@ def ask_install(uid, chat_id, mid, e, target: str, name: str, flag: str, passwor
                  servers.CONTAINER, SRV_INSTALL_TTL // 60), kb)
 
 
+def rollback_note(e) -> str:
+    """Приписка к ошибке добавления сервера — только если бот успел что-то
+    поменять на сервере. Состояние отката add_server кладёт в e.rollback."""
+    rb = getattr(e, "rollback", None)
+    if rb == "done":
+        return "\n\nВсё, что успел поставить на сервер, откатил."
+    if rb == "partial":
+        return ("\n\nОткатить удалось не всё: часть изменений на сервере могла остаться. "
+                "Проверь сервер перед повторной попыткой.")
+    if rb == "failed":
+        return ("\n\nОткатить изменения на сервере не удалось. "
+                "Проверь сервер перед повторной попыткой.")
+    return ""
+
+
 def run_add_server(uid, chat_id, mid, target: str, password: str, name: str, flag: str,
                    upd: bool = False, arch_key: str | None = None, install: bool = False,
                    expect_fp: str = "") -> None:
@@ -1778,8 +1795,7 @@ def run_add_server(uid, chat_id, mid, target: str, password: str, name: str, fla
         kb = types.InlineKeyboardMarkup(row_width=2)
         kb.row(types.InlineKeyboardButton("🔁 Заново", callback_data="srv_add"),
                types.InlineKeyboardButton("🖥 Серверы", callback_data="srv"))
-        safe_edit(chat_id, mid, "❌ <b>Сервер не добавлен</b>\n%s\n\nВсё, что успел поставить "
-                  "на сервер, откатил." % e, kb)
+        safe_edit(chat_id, mid, "❌ <b>Сервер не добавлен</b>\n%s%s" % (e, rollback_note(e)), kb)
         return
     if upd:
         render_servers(chat_id, mid, note="✅ Обёртка на сервере %s обновлена. Теперь «➖ Удалить сервер» → "
@@ -1839,16 +1855,22 @@ def route_servers(c, chat_id, mid, head, parts) -> None:
             _flag_chosen(uid, chat_id, mid, p, "")
     elif head == "srv_inst":
         tok = parts[1] if len(parts) > 1 else ""
-        p = _forget_install(uid, tok)
+        # забрать подтверждение атомарно: повторное нажатие уже ничего не найдёт
+        with _INSTALL_LOCK:
+            p = _forget_install(uid, tok)
         if p is None:
             render_servers(chat_id, mid, note="⌛ Подтверждение устарело — начни добавление заново.")
             return
         password = None
         try:
+            # пароль забираем до того, как стираем его из записи
+            password = p.pop("password", None)
             if time.time() - p.get("at", 0) > SRV_INSTALL_TTL:
                 render_servers(chat_id, mid, note="⌛ Подтверждение установки истекло — пароль забыт.")
                 return
-            password = p["password"] if "password" in p else None
+            if not password:
+                render_servers(chat_id, mid, note="⌛ Пароль уже забыт — начни добавление заново.")
+                return
             run_add_server(uid, chat_id, mid, p["target"], password, p["name"], p["flag"],
                            arch_key=p.get("arch_key"), install=True, expect_fp=p.get("fp", ""))
         finally:
@@ -2153,8 +2175,7 @@ def server_dialog(m, p: dict) -> None:
             kb = types.InlineKeyboardMarkup(row_width=2)
             kb.row(types.InlineKeyboardButton("🔁 Заново", callback_data="srv_add"),
                    types.InlineKeyboardButton("🖥 Серверы", callback_data="srv"))
-            safe_edit(chat_id, mid, "❌ <b>Сервер не добавлен</b>\n%s\n\nВсё, что успел поставить "
-                      "на сервер, откатил." % e, kb)
+            safe_edit(chat_id, mid, "❌ <b>Сервер не добавлен</b>\n%s%s" % (e, rollback_note(e)), kb)
         else:
             PENDING[uid] = p                     # тот же шаг ещё раз
             bot.reply_to(m, "❌ %s" % e)

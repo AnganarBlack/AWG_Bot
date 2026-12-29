@@ -159,7 +159,7 @@ class TestAddNeedsInstall(ts.Base):
     def test_install_then_add_and_fp_pin(self):
         servers.init_servers()
         seen = []
-        def installer(conn, say, undo):
+        def installer(conn, say, undo, changes=None):
             conn.has = True
             seen.append(1)
             return {"port": 49778, "created": True}
