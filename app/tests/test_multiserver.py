@@ -170,9 +170,8 @@ class TestRemoteMonitor(Base):
         rt = monitor.Runtime()
         self.assertEqual(monitor.tick_local(1000.0, cfg, rt, snap), [])
         alerts = monitor.tick_local(1060.0, cfg, rt, snap)
-        self.assertEqual(len(alerts), 1)
-        self.assertIn("Рига", alerts[0].text)
-        self.assertIn("SSH", alerts[0].text)
+        self.assertEqual(alerts, [])                  # обрыв SSH в чат не сообщается
+        self.assertEqual(rt.local_health, "unreachable")
 
 
 @unittest.skipUnless(os.path.exists(WRAPPER), "обёртка лежит рядом с app/ только в репозитории")
@@ -350,8 +349,7 @@ class TestBotMultiServer(Base):
             self.assertTrue(os.path.exists(os.path.join(d, "monitor_state.riga.json")))
             self.assertEqual(len(sent), 0)                    # один обрыв SSH ещё не тревога
             b.run_monitor_once(force=True)
-            self.assertEqual(len(sent), 1)
-            self.assertIn("Рига", sent[0].text)
+            self.assertEqual(len(sent), 0)            # «не отвечает по SSH» в чат не шлём
             b.render_monitor(1, 2)
             self.assertIn("сервер недоступен", self.edits[-1][0])
         finally:

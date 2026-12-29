@@ -25,6 +25,7 @@ DisableCookies=on сервер намеренно молчит на постор
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import urllib.error
@@ -635,12 +636,32 @@ def tick_local(now: float, cfg: dict, rt: Runtime, snap: LocalSnapshot) -> list[
         # один обрыв SSH (рестарт бота, краткий таймаут) — ещё не авария;
         # сбой самой проверки подтверждаем дольше: 3 такта подряд
         need = 2 if health == "unreachable" else 3
-        if rt.local_unreach_streak < need and prev == "ok":
-            health = "ok"
+        if rt.local_unreach_streak < need and prev in ("ok", "unreachable"):
+            health = "ok" if prev == "ok" else prev
     else:
         rt.local_unreach_streak = 0
 
-    if health != "ok" and prev == "ok":
+    if health == "unreachable":
+        # «сервер не отвечает по SSH» в чат не шлём: почти всегда ложное.
+        # Если до этого была настоящая авария (stopped, missing, …) — её состояние
+        # и сообщение сохраняем, обрыв SSH их не перекрывает.
+        if prev in ("ok", "unreachable"):
+            if prev == "ok":
+                rt.local_since = now
+            rt.local_health = "unreachable"
+        if prev != "unreachable":
+            logging.getLogger("awgbot").info(
+                "мониторинг%s: сервер не отвечает по SSH (%s) — в чат не сообщаю, состояние: %s",
+                _srv(cfg), first_error_line(snap.error) or "без подробностей", rt.local_health)
+        rt.last_local_ts = now
+        return alerts
+
+    if prev == "unreachable" and health == "ok":
+        # SSH снова отвечает после тихого обрыва: парного «снова в порядке» нет
+        # (в том числе если "unreachable" осталось в сохранённом состоянии до обновления)
+        rt.local_since = None
+        rt.local_msg_id = None
+    elif health != "ok" and prev in ("ok", "unreachable"):
         rt.local_since = now
         text = format_local_fail(health, snap, cfg)
         alerts.append(Alert(key="local", kind="fail", text=text))
@@ -711,21 +732,15 @@ def _ru_api_ok(now: float, cfg: dict, rt: Runtime) -> list[Alert]:
 
 
 def format_tcp_fail(tcp: dict, cfg: dict, host: str, ping: dict | None = None) -> str:
+    """Коротко: заголовок и отказы TCP по нодам. Пинг в текст не выводим
+    (на решение о блокировке он по-прежнему влияет — см. ru_ip_blocked)."""
     fails = []
     for node, payload in (tcp or {}).items():
         if classify_tcp_result(payload) == "blocked":
-            fails.append("• %s (tcp) — %s" % (node.split(".")[0], _short_result(payload)))
-    for node, payload in (ping or {}).items():
-        if classify_ping_result(payload) == "blocked":
-            fails.append("• %s (ping) — %s" % (node.split(".")[0], _short_result(payload)))
-    return (
-        ("🚨 <b>Недоступен из РФ: %s%s</b>\n" % (host, _srv(cfg))) +
-        "Ни одна российская нода check-host не достучалась до адреса "
-        "(ping и tcp <code>%s:%s</code>; нужно несколько полных замеров подряд).\n"
-        "%s\n\n"
-        "Это про достижимость IP, не про рукопожатие AWG."
-        % (host, cfg.get("tcp_port"), "\n".join(fails) or "нет подробностей")
-    )
+            fails.append("• %s — %s" % (_esc_plain(node.split(".")[0]),
+                                       _esc_plain(_short_result(payload))))
+    head = "🚨 <b>Недоступен из РФ: %s%s</b>" % (host, _srv(cfg))
+    return head + ("\n" + "\n".join(fails) if fails else "")
 
 
 def _store_results(slot: dict, raw: dict | None) -> None:

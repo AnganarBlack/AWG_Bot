@@ -318,7 +318,9 @@ class TestMonitorAfterRemoval(LocalBase):
         fails = [a for a in self.sent if a.key == "ru" and a.kind == "fail"]
         self.assertEqual(len(fails), 1)
         self.assertIn("Недоступен из РФ", fails[0].text)
-        self.assertIn("ping и tcp", fails[0].text)
+        self.assertIn("• ru1 — Connection timed out", fails[0].text)
+        self.assertNotIn("ping и tcp", fails[0].text)
+        self.assertNotIn("(ping)", fails[0].text)
         b._LAST_RU_CALL[0] = 0.0
         b.run_monitor_once(now=70000.0 + 1800)                   # тревога держится — без повторов
         self.assertEqual(len([a for a in self.sent if a.kind == "fail"]), 1)
@@ -393,10 +395,12 @@ class TestMonitorUnits(unittest.TestCase):
         self.assertEqual(monitor.tick_local(1, cfg, rt, snap), [])
         self.assertEqual(rt.local_health, "ok")
         al = monitor.tick_local(2, cfg, rt, snap)
-        self.assertEqual(len(al), 1)
-        self.assertEqual(al[0].kind, "fail")
-        self.assertIn("не отвечает по SSH", al[0].text)
+        self.assertEqual(al, [])                      # «не отвечает по SSH» в чат не шлём
         self.assertEqual(rt.local_health, "unreachable")
+        ok = LocalSnapshot(container_exists=True, running=True, status="running",
+                           iface_up=True, listen_port=46102)
+        self.assertEqual(monitor.tick_local(3, cfg, rt, ok), [])   # и парного «снова в порядке» нет
+        self.assertEqual(rt.local_health, "ok")
 
     def test_classify_tcp(self):
         c = monitor.classify_tcp_result
